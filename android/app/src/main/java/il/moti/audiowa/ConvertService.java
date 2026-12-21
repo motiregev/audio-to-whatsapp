@@ -117,7 +117,7 @@ public class ConvertService extends Service {
         android.content.SharedPreferences prefs = getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE);
         Job.converter = new Converter(this,
                 prefs.getBoolean(MainActivity.PREF_BOOST, false),
-                prefs.getBoolean(MainActivity.PREF_PAUSES, false));
+                false); // shortening pauses: turned off by request
         Job.changed();
         final Converter conv = Job.converter;
 

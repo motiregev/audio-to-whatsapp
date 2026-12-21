@@ -466,7 +466,6 @@ public class MainActivity extends Activity {
     static final String ACTION_SEND_WA = "il.moti.audiowa.SEND_WA";
     static final String PREFS = "settings";
     static final String PREF_BOOST = "boost";
-    static final String PREF_PAUSES = "pauses";
     private List<File> renderedFiles;
 
     private void start(List<Uri> uris) {
@@ -621,10 +620,8 @@ public class MainActivity extends Activity {
         android.content.SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         c.addView(settingSwitch(prefs, PREF_BOOST, "הגברת הקלטות חלשות",
                 "מגביר הקלטה חלשה לעוצמה רגילה, כמו להגביר ווליום – בלי עיוות ובלי צרימות. בהקלטה שכבר חזקה כמעט לא משנה."), lp(-1, -2, 12));
-        c.addView(settingSwitch(prefs, PREF_PAUSES, "קיצור שתיקות ארוכות",
-                "שתיקה של יותר משנייה מתקצרת לפחות משנייה. ההקלטה נעשית קצרה יותר, והאיכות עולה."), lp(-1, -2, 12));
         TextView note = text(13, MUTED, false);
-        note.setText("כשאחת ההגדרות דלוקה, גם קובץ MP3/M4A קטן עובר המרה (כדי להחיל אותה).");
+        note.setText("כשההגברה דלוקה, גם קובץ MP3/M4A קטן עובר המרה (כדי להגביר אותו).");
         c.addView(note, lp(-1, -2, 10));
         return c;
     }
