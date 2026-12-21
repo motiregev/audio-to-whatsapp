@@ -54,6 +54,13 @@ public class Converter {
 
     private final Context ctx;
     private final boolean boost, shortenPauses;
+    /** Very long recordings: one file (sent as a WhatsApp document) instead of splitting into parts. */
+    private boolean oneFile;
+
+    public Converter oneFile(boolean on) {
+        oneFile = on;
+        return this;
+    }
     private volatile boolean cancelled;
 
     public Converter(Context ctx, boolean boost, boolean shortenPauses) {
@@ -159,11 +166,16 @@ public class Converter {
         long partSamples;
     }
 
-    static Plan plan(long durationUs, boolean opusRates) {
+    /** Bitrate for a recording too long to fit 16 MB, when it is kept as one file (sent as a document). */
+    static final int ONE_FILE_BITRATE = 24000;
+
+    Plan plan(long durationUs, boolean opusRates) {
         double durSec = durationUs / 1e6;
         Plan p = new Plan();
         int bitrate = (int) (TARGET_BYTES * 8 / durSec * 0.95);
-        if (bitrate < MIN_BITRATE) {
+        if (bitrate < MIN_BITRATE && oneFile) {
+            bitrate = ONE_FILE_BITRATE; // bigger than 16 MB: WhatsApp gets it as a document
+        } else if (bitrate < MIN_BITRATE) {
             p.parts = (int) Math.ceil(durSec * MIN_BITRATE / (TARGET_BYTES * 8 * 0.95));
             bitrate = (int) (TARGET_BYTES * 8 / (durSec / p.parts) * 0.95);
         }
@@ -206,7 +218,7 @@ public class Converter {
         result.format = "Ogg/Opus";
 
         org.concentus.OpusDecoder dec = new org.concentus.OpusDecoder(p.outRate, r.channels);
-        PartSink sink = new PartSink(outDir, baseName, p.parts, p.partSamples, p.outRate, p.bitrate, p.heAac, result.files);
+        PartSink sink = new PartSink(outDir, baseName, p.parts, p.partSamples, p.outRate, p.bitrate, p.heAac, result.files, !oneFile);
         Enhancer en = new Enhancer(p.outRate, boost, shortenPauses, sink::write);
         short[] pcm = new short[5760 * r.channels];
         short[] mono = new short[5760];
@@ -314,7 +326,7 @@ public class Converter {
         int channels = inFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT) ? inFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT) : 1;
         int pcmEncoding = AudioFormat.ENCODING_PCM_16BIT;
         Resampler rs = new Resampler(inRate, outRate);
-        PartSink sink = new PartSink(outDir, baseName, parts, partSamples, outRate, bitrate, heAac, result.files);
+        PartSink sink = new PartSink(outDir, baseName, parts, partSamples, outRate, bitrate, heAac, result.files, !oneFile);
         Enhancer en = new Enhancer(outRate, boost, shortenPauses, sink::write);
 
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
@@ -487,11 +499,13 @@ public class Converter {
         final long partSamples;
         final int rate, bitrate;
         final boolean heAac;
+        final boolean sizeGuard;
         final List<File> files;
         AacWriter cur;
         int index = 0;
 
-        PartSink(File dir, String base, int parts, long partSamples, int rate, int bitrate, boolean heAac, List<File> files) {
+        PartSink(File dir, String base, int parts, long partSamples, int rate, int bitrate, boolean heAac, List<File> files, boolean sizeGuard) {
+            this.sizeGuard = sizeGuard;
             this.heAac = heAac;
             this.dir = dir;
             this.base = base;
@@ -579,7 +593,7 @@ public class Converter {
                 cur.write(pcm, off, cnt);
                 off += cnt;
                 n -= cnt;
-                if (cur.samples >= partSamples || cur.bytes >= HARD_LIMIT_BYTES) {
+                if (cur.samples >= partSamples || (sizeGuard && cur.bytes >= HARD_LIMIT_BYTES)) {
                     cur.finish();
                     cur = null;
                 }

@@ -189,7 +189,7 @@ public class MainActivity extends Activity {
                 + "1. באפליקציה שמקליטה, לוחצים \"שיתוף\" על ההקלטה ובוחרים \"ממיר לווצאפ\".\n"
                 + "2. האפליקציה מזהה לבד את סוג הקובץ (OGG, OPUS, MP3, M4A, WAV, AMR, FLAC וגם סרטונים) וממירה לבד – לקובץ M4A שכל טלפון ומחשב פותחים, תמיד מתחת ל-16 מגה.\n"
                 + "3. לוחצים \"שלח בווצאפ\" ובוחרים למי.\n\n"
-                + "הקלטה ארוכה מאוד (מעל כשעתיים) מתחלקת אוטומטית לכמה חלקים, וכולם נשלחים יחד.\n\nאפשר לצאת מהאפליקציה בזמן ההמרה – היא ממשיכה ברקע, ומגיעה הודעה עם כפתור \"שלח בווצאפ\" כשהיא מוכנה.");
+                + "הקלטה ארוכה מאוד (מעל כשעתיים) נשלחת כקובץ אחד כמסמך בווצאפ (או מתחלקת לחלקים, לפי ההגדרות).\n\nאפשר לצאת מהאפליקציה בזמן ההמרה – היא ממשיכה ברקע, ומגיעה הודעה עם כפתור \"שלח בווצאפ\" כשהיא מוכנה.");
         col.addView(help, lp(-1, -2, 20));
 
         versionText = text(13, MUTED, false);
@@ -466,6 +466,9 @@ public class MainActivity extends Activity {
     static final String ACTION_SEND_WA = "il.moti.audiowa.SEND_WA";
     static final String PREFS = "settings";
     static final String PREF_BOOST = "boost";
+    static final String PREF_ONE_FILE = "oneFile";
+    /** WhatsApp sends audio only up to 16 MB; anything bigger is shared as a document. */
+    static final long WA_AUDIO_LIMIT = 16L * 1024 * 1024 - 64 * 1024;
     private List<File> renderedFiles;
 
     private void start(List<Uri> uris) {
@@ -523,6 +526,9 @@ public class MainActivity extends Activity {
                 len = formatDuration(outMs) + " (קוצר מ-" + len + ")";
             info = String.format(Locale.US, "אורך %s · איכות %d kbps · סה\"כ %.1f מגה",
                     len, ConvertService.Job.bitrate / 1000, total / 1048576.0);
+            boolean asDoc = false;
+            for (File f : files) asDoc |= f.length() > WA_AUDIO_LIMIT;
+            if (asDoc) info += "\nגדול מ-16 מגה – יישלח בווצאפ כמסמך (נפתח ומתנגן כרגיל).";
             if (ConvertService.Job.copied) info = "הקובץ כבר מתאים לווצאפ, אז הוא נשלח כמו שהוא – בלי המרה.\n" + info;
             if (!ConvertService.Job.format.isEmpty()) info = "סוג הקובץ המקורי: " + ConvertService.Job.format + "\n" + info;
         } else {
@@ -607,6 +613,10 @@ public class MainActivity extends Activity {
             if (f.getName().endsWith(".mp3")) mp3 = true;
             else m4a = true;
         }
+        for (File f : files) {
+            // Too big for a WhatsApp audio message: share it as a document instead.
+            if (f.length() > WA_AUDIO_LIMIT) return "application/octet-stream";
+        }
         return mp3 && m4a ? "audio/*" : mp3 ? "audio/mpeg" : "audio/mp4";
     }
 
@@ -619,21 +629,23 @@ public class MainActivity extends Activity {
         c.addView(t);
         android.content.SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         c.addView(settingSwitch(prefs, PREF_BOOST, "הגברת הקלטות חלשות",
-                "מגביר הקלטה חלשה לעוצמה רגילה, כמו להגביר ווליום – בלי עיוות ובלי צרימות. בהקלטה שכבר חזקה כמעט לא משנה."), lp(-1, -2, 12));
+                false, "מגביר הקלטה חלשה לעוצמה רגילה, כמו להגביר ווליום – בלי עיוות ובלי צרימות. בהקלטה שכבר חזקה כמעט לא משנה."), lp(-1, -2, 12));
+        c.addView(settingSwitch(prefs, PREF_ONE_FILE, "הקלטה ארוכה מאוד – קובץ אחד כמסמך", true,
+                "הקלטה שלא נכנסת ב-16 מגה (מעל כשעתיים) נשארת קובץ אחד באיכות טובה, ונשלחת בווצאפ כמסמך במקום להתחלק לחלקים."), lp(-1, -2, 12));
         TextView note = text(13, MUTED, false);
         note.setText("כשההגברה דלוקה, גם קובץ MP3/M4A קטן עובר המרה (כדי להגביר אותו).");
         c.addView(note, lp(-1, -2, 10));
         return c;
     }
 
-    private View settingSwitch(android.content.SharedPreferences prefs, String key, String title, String desc) {
+    private View settingSwitch(android.content.SharedPreferences prefs, String key, String title, boolean def, String desc) {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         android.widget.Switch sw = new android.widget.Switch(this);
         sw.setText(title);
         sw.setTextSize(16);
         sw.setTextColor(TEXT);
-        sw.setChecked(prefs.getBoolean(key, false));
+        sw.setChecked(prefs.getBoolean(key, def));
         sw.setOnCheckedChangeListener((b, on) -> prefs.edit().putBoolean(key, on).apply());
         box.addView(sw, new LinearLayout.LayoutParams(-1, -2));
         TextView d = text(13, MUTED, false);
