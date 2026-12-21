@@ -15,8 +15,16 @@ import java.io.FileNotFoundException;
 public class OutputProvider extends ContentProvider {
     static final String AUTHORITY = "il.moti.audiowa.files";
 
+    /** Files live in cache/out (converted audio) or cache/update (downloaded app update). */
     static Uri uriFor(File f) {
-        return new Uri.Builder().scheme("content").authority(AUTHORITY).appendPath(f.getName()).build();
+        return new Uri.Builder().scheme("content").authority(AUTHORITY)
+                .appendPath(f.getParentFile().getName()).appendPath(f.getName()).build();
+    }
+
+    static File updateDir(android.content.Context ctx) {
+        File d = new File(ctx.getCacheDir(), "update");
+        d.mkdirs();
+        return d;
     }
 
     static File outDir(android.content.Context ctx) {
@@ -26,9 +34,15 @@ public class OutputProvider extends ContentProvider {
     }
 
     private File fileFor(Uri uri) throws FileNotFoundException {
-        String name = uri.getLastPathSegment();
-        if (name == null || name.contains("/") || name.contains("..")) throw new FileNotFoundException();
-        File f = new File(outDir(getContext()), name);
+        java.util.List<String> seg = uri.getPathSegments();
+        if (seg.size() != 2) throw new FileNotFoundException();
+        String dir = seg.get(0), name = seg.get(1);
+        if (name.contains("/") || name.contains("..")) throw new FileNotFoundException();
+        File base;
+        if ("out".equals(dir)) base = outDir(getContext());
+        else if ("update".equals(dir)) base = updateDir(getContext());
+        else throw new FileNotFoundException();
+        File f = new File(base, name);
         if (!f.exists()) throw new FileNotFoundException(name);
         return f;
     }
@@ -55,7 +69,10 @@ public class OutputProvider extends ContentProvider {
         return c;
     }
 
-    @Override public String getType(Uri uri) { return "audio/mp4"; }
+    @Override public String getType(Uri uri) {
+        String n = uri.getLastPathSegment();
+        return n != null && n.endsWith(".apk") ? "application/vnd.android.package-archive" : "audio/mp4";
+    }
     @Override public Uri insert(Uri uri, ContentValues v) { return null; }
     @Override public int delete(Uri uri, String s, String[] a) { return 0; }
     @Override public int update(Uri uri, ContentValues v, String s, String[] a) { return 0; }

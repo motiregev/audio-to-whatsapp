@@ -20,6 +20,17 @@ import android.os.Looper;
 import android.os.Parcelable;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
+import android.provider.Settings;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.io.FileOutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -54,7 +65,12 @@ public class MainActivity extends Activity {
     private final Handler ui = new Handler(Looper.getMainLooper());
     private TextView status, details;
     private ProgressBar progress;
-    private Button cancelBtn, whatsappBtn, shareBtn, saveBtn, pickBtn;
+    private Button cancelBtn, whatsappBtn, shareBtn, saveBtn, pickBtn, updateBtn;
+    private TextView versionText;
+    private String updateUrl;
+    private int updateBuild;
+    private boolean downloading;
+    private static final String RELEASE_API = "https://api.github.com/repos/motiregev/audio-to-whatsapp/releases/tags/latest";
     private LinearLayout filesBox;
     private Converter converter;
     private boolean busy;
@@ -68,6 +84,7 @@ public class MainActivity extends Activity {
         buildUi();
         showIdle();
         handleIntent(getIntent());
+        checkForUpdate(false);
     }
 
     @Override
@@ -107,6 +124,13 @@ public class MainActivity extends Activity {
         col.setPadding(dp(16), dp(16), dp(16), dp(24));
         scroll.addView(col);
         root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+
+        updateBtn = button("", Color.parseColor("#FFB300"), TEXT);
+        updateBtn.setVisibility(View.GONE);
+        updateBtn.setOnClickListener(v -> downloadAndInstall());
+        LinearLayout.LayoutParams up = lp(-1, dp(56), 0);
+        up.bottomMargin = dp(14);
+        col.addView(updateBtn, up);
 
         LinearLayout card = card();
         status = text(20, TEXT, true);
@@ -150,6 +174,12 @@ public class MainActivity extends Activity {
                 + "3. לוחצים \"שלח בווצאפ\" ובוחרים למי.\n\n"
                 + "הקלטה ארוכה מאוד (מעל כשעתיים) מתחלקת אוטומטית לכמה חלקים, וכולם נשלחים יחד.");
         col.addView(help, lp(-1, -2, 0));
+
+        versionText = text(13, MUTED, false);
+        versionText.setText("גרסה " + currentBuild() + " · לחץ כאן לבדיקת עדכונים");
+        versionText.setPadding(0, dp(12), 0, dp(12));
+        versionText.setOnClickListener(v -> checkForUpdate(true));
+        col.addView(versionText, lp(-1, -2, 16));
 
         setContentView(root);
     }
@@ -218,6 +248,140 @@ public class MainActivity extends Activity {
         saveBtn.setVisibility(v);
         filesBox.setVisibility(v);
         pickBtn.setText(on ? "המר הקלטה אחרת" : "בחר הקלטה מהטלפון");
+    }
+
+    // ---------- In-app update (from the "latest" GitHub release) ----------
+
+    private long currentBuild() {
+        try {
+            return getPackageManager().getPackageInfo(getPackageName(), 0).getLongVersionCode();
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    private void checkForUpdate(boolean manual) {
+        if (manual) versionText.setText("בודק עדכונים…");
+        new Thread(() -> {
+            String msg = null;
+            try {
+                HttpURLConnection c = (HttpURLConnection) new URL(RELEASE_API).openConnection();
+                c.setRequestProperty("Accept", "application/vnd.github+json");
+                c.setConnectTimeout(10000);
+                c.setReadTimeout(15000);
+                InputStream in = c.getInputStream();
+                ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
+                in.close();
+                JSONObject j = new JSONObject(bo.toString("UTF-8"));
+                Matcher m = Pattern.compile("build (\\d+)").matcher(j.optString("name"));
+                JSONArray assets = j.getJSONArray("assets");
+                String url = null;
+                for (int i = 0; i < assets.length(); i++) {
+                    String u = assets.getJSONObject(i).getString("browser_download_url");
+                    if (u.endsWith(".apk")) url = u;
+                }
+                if (m.find() && url != null) {
+                    int latest = Integer.parseInt(m.group(1));
+                    if (latest > currentBuild()) {
+                        final String fu = url;
+                        ui.post(() -> showUpdate(fu, latest));
+                    } else {
+                        msg = "יש לך את הגרסה האחרונה";
+                    }
+                }
+            } catch (Exception e) {
+                msg = "אין חיבור לבדיקת עדכונים";
+            }
+            final String fm = msg;
+            ui.post(() -> {
+                versionText.setText("גרסה " + currentBuild() + " · לחץ כאן לבדיקת עדכונים");
+                if (manual && fm != null) Toast.makeText(this, fm, Toast.LENGTH_SHORT).show();
+            });
+        }).start();
+    }
+
+    private void showUpdate(String url, int build) {
+        updateUrl = url;
+        updateBuild = build;
+        updateBtn.setText("⬆ יש גרסה חדשה – לחץ לעדכון");
+        updateBtn.setVisibility(View.VISIBLE);
+    }
+
+    private File updateFile() {
+        return new File(OutputProvider.updateDir(this), "audio-to-whatsapp-" + updateBuild + ".apk");
+    }
+
+    private void downloadAndInstall() {
+        if (downloading || updateUrl == null) return;
+        if (!getPackageManager().canRequestPackageInstalls()) {
+            Toast.makeText(this, "אשר \"התקנת אפליקציות\" לממיר, חזור ולחץ שוב על העדכון", Toast.LENGTH_LONG).show();
+            startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName())));
+            return;
+        }
+        File f = updateFile();
+        if (f.exists() && f.length() > 0) {
+            install(f);
+            return;
+        }
+        downloading = true;
+        updateBtn.setText("מוריד עדכון…");
+        new Thread(() -> {
+            File tmp = new File(f.getPath() + ".part");
+            boolean ok = false;
+            try {
+                File[] old = OutputProvider.updateDir(this).listFiles();
+                if (old != null) for (File o : old) o.delete();
+                HttpURLConnection c = (HttpURLConnection) new URL(updateUrl).openConnection();
+                c.setInstanceFollowRedirects(true);
+                c.setConnectTimeout(15000);
+                c.setReadTimeout(30000);
+                long total = c.getContentLengthLong();
+                try (InputStream in = c.getInputStream(); OutputStream out = new FileOutputStream(tmp)) {
+                    byte[] buf = new byte[65536];
+                    long got = 0;
+                    int n;
+                    int lastPct = -1;
+                    while ((n = in.read(buf)) > 0) {
+                        out.write(buf, 0, n);
+                        got += n;
+                        if (total > 0) {
+                            int pct = (int) (100 * got / total);
+                            if (pct != lastPct) {
+                                lastPct = pct;
+                                ui.post(() -> updateBtn.setText("מוריד עדכון… " + pct + "%"));
+                            }
+                        }
+                    }
+                }
+                ok = tmp.renameTo(f);
+            } catch (Exception e) {
+                tmp.delete();
+            }
+            final boolean fok = ok;
+            ui.post(() -> {
+                downloading = false;
+                if (fok) {
+                    updateBtn.setText("⬆ התקן את העדכון");
+                    install(f);
+                } else {
+                    updateBtn.setText("⬆ ההורדה נכשלה – לחץ לנסות שוב");
+                }
+            });
+        }).start();
+    }
+
+    private void install(File apk) {
+        Intent i = new Intent(Intent.ACTION_VIEW);
+        i.setDataAndType(OutputProvider.uriFor(apk), "application/vnd.android.package-archive");
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+        try {
+            startActivity(i);
+        } catch (ActivityNotFoundException e) {
+            Toast.makeText(this, "לא ניתן לפתוח את ההתקנה", Toast.LENGTH_SHORT).show();
+        }
     }
 
     // ---------- Input ----------
