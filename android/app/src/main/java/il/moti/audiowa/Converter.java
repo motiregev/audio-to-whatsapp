@@ -100,7 +100,17 @@ public class Converter {
 
         String mime = inFmt.getString(MediaFormat.KEY_MIME);
         MediaCodec dec = MediaCodec.createDecoderByType(mime);
-        dec.configure(inFmt, null, null, 0);
+        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_FOREGROUND);
+        MediaFormat fastFmt = new MediaFormat(inFmt);
+        fastFmt.setInteger(MediaFormat.KEY_PRIORITY, 1);              // not real-time: run as fast as possible
+        fastFmt.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE);
+        try {
+            dec.configure(fastFmt, null, null, 0);
+        } catch (Exception e) {
+            dec.release();
+            dec = MediaCodec.createDecoderByType(mime);
+            dec.configure(inFmt, null, null, 0);
+        }
         dec.start();
 
         int inRate = inFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE) ? inFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE) : 48000;
@@ -276,11 +286,44 @@ public class Converter {
             this.files = files;
         }
 
-        /** Collects the small decoder chunks into big blocks, so the encoder gets fewer, fuller buffers. */
-        final short[] pending = new short[16384];
+        /**
+         * Decoding and encoding run at the same time on two threads: this thread collects the decoder's
+         * small chunks into big blocks and hands them over a queue to the encoder thread.
+         */
+        private static final short[] END = new short[0];
+        private final java.util.concurrent.ArrayBlockingQueue<short[]> queue = new java.util.concurrent.ArrayBlockingQueue<>(24);
+        private final java.util.concurrent.ArrayBlockingQueue<short[]> free = new java.util.concurrent.ArrayBlockingQueue<>(32);
+        private volatile Exception encError;
+        private volatile boolean stop;
+        private Thread encThread;
+        short[] pending = new short[16384];
         int pendingN = 0;
 
+        private void startEncoder() {
+            encThread = new Thread(() -> {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_FOREGROUND);
+                try {
+                    while (true) {
+                        short[] b = queue.take();
+                        if (b == END) break;
+                        if (!stop) writeNow(b, b.length == 16384 ? 16384 : b.length);
+                        if (b.length == 16384) free.offer(b);
+                    }
+                    if (cur != null) {
+                        cur.finish();
+                        cur = null;
+                    }
+                } catch (Exception e) {
+                    encError = e;
+                    stop = true;
+                    queue.clear();
+                }
+            }, "aac-encoder");
+            encThread.start();
+        }
+
         void write(short[] pcm, int n) throws Exception {
+            if (encError != null) throw encError;
             int off = 0;
             while (n > 0) {
                 int cnt = Math.min(n, pending.length - pendingN);
@@ -293,8 +336,22 @@ public class Converter {
         }
 
         private void flush() throws Exception {
-            if (pendingN > 0) writeNow(pending, pendingN);
+            if (pendingN == 0) return;
+            if (encThread == null) startEncoder();
+            short[] block = pendingN == pending.length ? pending : java.util.Arrays.copyOf(pending, pendingN);
+            while (!queue.offer(block, 200, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                if (encError != null) throw encError;
+            }
+            short[] next = free.poll();
+            pending = next != null ? next : new short[16384];
             pendingN = 0;
+        }
+
+        private void endEncoder() throws Exception {
+            if (encThread == null) return;
+            while (encThread.isAlive() && !queue.offer(END, 200, java.util.concurrent.TimeUnit.MILLISECONDS)) { }
+            encThread.join();
+            encThread = null;
         }
 
         private void writeNow(short[] pcm, int n) throws Exception {
@@ -323,10 +380,8 @@ public class Converter {
 
         void finish() throws Exception {
             flush();
-            if (cur != null) {
-                cur.finish();
-                cur = null;
-            }
+            endEncoder();
+            if (encError != null) throw encError;
             // If the size guard split a file that was planned as one, give the first part a part name too.
             if (files.size() > 1 && parts == 1) {
                 File first = files.get(0);
@@ -336,6 +391,9 @@ public class Converter {
         }
 
         void abort() {
+            stop = true;
+            queue.clear();
+            try { endEncoder(); } catch (Exception ignored) { }
             if (cur != null) {
                 try { cur.finish(); } catch (Exception ignored) { }
                 cur = null;
@@ -372,7 +430,19 @@ public class Converter {
         }
 
         private static MediaCodec createEncoder(int rate, int bitrate, int profile) throws Exception {
+            try {
+                return createEncoder(rate, bitrate, profile, true);
+            } catch (Exception e) {
+                return createEncoder(rate, bitrate, profile, false);
+            }
+        }
+
+        private static MediaCodec createEncoder(int rate, int bitrate, int profile, boolean fast) throws Exception {
             MediaFormat f = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, rate, 1);
+            if (fast) {
+                f.setInteger(MediaFormat.KEY_PRIORITY, 1);
+                f.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE);
+            }
             f.setInteger(MediaFormat.KEY_AAC_PROFILE, profile);
             f.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
             f.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384);
