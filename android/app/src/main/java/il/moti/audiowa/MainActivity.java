@@ -72,7 +72,6 @@ public class MainActivity extends Activity {
     private boolean downloading;
     private static final String RELEASE_API = "https://api.github.com/repos/motiregev/audio-to-whatsapp/releases/tags/latest";
     private LinearLayout filesBox;
-    private Converter converter;
     private boolean busy;
     private final List<File> outputs = new ArrayList<>();
     private MediaPlayer player;
@@ -82,7 +81,7 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle b) {
         super.onCreate(b);
         buildUi();
-        showIdle();
+        render();
         handleIntent(getIntent());
         checkForUpdate(false);
     }
@@ -97,8 +96,20 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         stopPlayer();
-        if (converter != null) converter.cancel();
         super.onDestroy();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        ConvertService.Job.listener = this::render;
+        render();
+    }
+
+    @Override
+    protected void onPause() {
+        if (ConvertService.Job.listener != null) ConvertService.Job.listener = null;
+        super.onPause();
     }
 
     // ---------- UI ----------
@@ -142,7 +153,7 @@ public class MainActivity extends Activity {
         card.addView(details, lp(-1, -2, 6));
         card.addView(progress, lp(-1, dp(14), 14));
         cancelBtn = button("ביטול", Color.WHITE, TEXT);
-        cancelBtn.setOnClickListener(v -> { if (converter != null) converter.cancel(); });
+        cancelBtn.setOnClickListener(v -> { if (ConvertService.Job.converter != null) ConvertService.Job.converter.cancel(); });
         card.addView(cancelBtn, lp(-1, -2, 8));
         col.addView(card);
 
@@ -172,7 +183,7 @@ public class MainActivity extends Activity {
                 + "1. באפליקציה שמקליטה, לוחצים \"שיתוף\" על ההקלטה ובוחרים \"ממיר לווצאפ\".\n"
                 + "2. ההמרה מתחילה לבד – לקובץ M4A שכל טלפון ומחשב פותחים, תמיד מתחת ל-16 מגה.\n"
                 + "3. לוחצים \"שלח בווצאפ\" ובוחרים למי.\n\n"
-                + "הקלטה ארוכה מאוד (מעל כשעתיים) מתחלקת אוטומטית לכמה חלקים, וכולם נשלחים יחד.");
+                + "הקלטה ארוכה מאוד (מעל כשעתיים) מתחלקת אוטומטית לכמה חלקים, וכולם נשלחים יחד.\n\nאפשר לצאת מהאפליקציה בזמן ההמרה – היא ממשיכה ברקע, ומגיעה הודעה עם כפתור \"שלח בווצאפ\" כשהיא מוכנה.");
         col.addView(help, lp(-1, -2, 0));
 
         versionText = text(13, MUTED, false);
@@ -390,6 +401,13 @@ public class MainActivity extends Activity {
         if (in == null) return;
         List<Uri> uris = new ArrayList<>();
         String action = in.getAction();
+        if (ACTION_SEND_WA.equals(action)) {
+            in.setAction(Intent.ACTION_MAIN);
+            getSystemService(android.app.NotificationManager.class).cancel(ConvertService.NOTIF_DONE);
+            render();
+            shareToWhatsApp();
+            return;
+        }
         if (Intent.ACTION_SEND.equals(action)) {
             Parcelable p = in.getParcelableExtra(Intent.EXTRA_STREAM);
             if (p instanceof Uri) uris.add((Uri) p);
@@ -438,82 +456,79 @@ public class MainActivity extends Activity {
 
     // ---------- Conversion ----------
 
+    static final String ACTION_SEND_WA = "il.moti.audiowa.SEND_WA";
+    private List<File> renderedFiles;
+
     private void start(List<Uri> uris) {
-        if (busy) {
+        if (ConvertService.Job.running) {
             Toast.makeText(this, "ממתין לסיום ההמרה הנוכחית", Toast.LENGTH_SHORT).show();
             return;
         }
-        busy = true;
         stopPlayer();
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        setResultButtons(false);
-        pickBtn.setEnabled(false);
-        progress.setVisibility(View.VISIBLE);
-        progress.setProgress(0);
-        cancelBtn.setVisibility(View.VISIBLE);
-        status.setText("ממיר…");
-        details.setText("");
-        converter = new Converter(this);
-        final Converter conv = converter;
-
-        new Thread(() -> {
-            File dir = OutputProvider.outDir(this);
-            File[] old = dir.listFiles();
-            if (old != null) for (File f : old) f.delete();
-            List<File> all = new ArrayList<>();
-            Set<String> used = new HashSet<>();
-            String error = null;
-            int lastBitrate = 0;
-            long totalMs = 0;
-            try {
-                for (int k = 0; k < uris.size(); k++) {
-                    final int idx = k;
-                    final int count = uris.size();
-                    Uri u = uris.get(k);
-                    String base = unique(baseName(u), used);
-                    ui.post(() -> details.setText((count > 1 ? "קובץ " + (idx + 1) + " מתוך " + count + "\n" : "") + base));
-                    Converter.Result r = conv.convert(u, dir, base, f ->
-                            ui.post(() -> {
-                                progress.setProgress((int) (1000 * (idx + f) / count));
-                                status.setText("ממיר… " + (int) (100 * (idx + f) / count) + "%");
-                            }));
-                    all.addAll(r.files);
-                    lastBitrate = r.bitrate;
-                    totalMs += r.durationMs;
-                }
-            } catch (InterruptedException e) {
-                error = "ההמרה בוטלה";
-            } catch (Throwable e) {
-                error = "לא הצלחתי להמיר את הקובץ.\n" + (e.getMessage() == null ? e.toString() : e.getMessage());
-            }
-            final String err = error;
-            final int br = lastBitrate;
-            final long ms = totalMs;
-            ui.post(() -> finished(all, err, br, ms));
-        }).start();
+        if (android.os.Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 5);
+        }
+        ConvertService.start(this, uris);
+        render();
     }
 
-    private void finished(List<File> files, String error, int bitrate, long totalMs) {
-        if (isDestroyed()) return;
+    /** Shows the current state of the conversion (it runs in ConvertService, also in the background). */
+    private void render() {
+        if (ConvertService.Job.running) {
+            busy = true;
+            pickBtn.setEnabled(false);
+            progress.setVisibility(View.VISIBLE);
+            progress.setProgress((int) (1000 * ConvertService.Job.progress));
+            cancelBtn.setVisibility(View.VISIBLE);
+            status.setText("ממיר… " + (int) (100 * ConvertService.Job.progress) + "%");
+            details.setText(ConvertService.Job.fileLabel
+                    + "\n\nאפשר לצאת מהאפליקציה או לכבות מסך – ההמרה ממשיכה, ותקבל הודעה כשהיא מוכנה.");
+            setResultButtons(false);
+            outputs.clear();
+            renderedFiles = null;
+            return;
+        }
         busy = false;
-        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         pickBtn.setEnabled(true);
         progress.setVisibility(View.GONE);
         cancelBtn.setVisibility(View.GONE);
-        outputs.clear();
-        if (error != null || files.isEmpty()) {
-            status.setText(error != null ? error : "לא נוצר קובץ");
-            details.setText("");
-            setResultButtons(false);
-            return;
+        List<File> files;
+        String title;
+        String info = "";
+        if (ConvertService.Job.hasResult) {
+            if (ConvertService.Job.error != null) {
+                status.setText(ConvertService.Job.error);
+                details.setText("");
+                outputs.clear();
+                setResultButtons(false);
+                return;
+            }
+            files = ConvertService.Job.outputs;
+            long total = 0;
+            for (File f : files) total += f.length();
+            title = files.size() == 1 ? "✓ מוכן לשליחה" : "✓ מוכן לשליחה – " + files.size() + " חלקים";
+            info = String.format(Locale.US, "אורך %s · איכות %d kbps · סה\"כ %.1f מגה",
+                    formatDuration(ConvertService.Job.totalMs), ConvertService.Job.bitrate / 1000, total / 1048576.0);
+        } else {
+            // App was reopened: show the last converted files, if any are still here.
+            File[] last = OutputProvider.outDir(this).listFiles((d, n) -> n.endsWith(".m4a"));
+            if (last == null || last.length == 0) {
+                showIdle();
+                return;
+            }
+            java.util.Arrays.sort(last);
+            files = new ArrayList<>(java.util.Arrays.asList(last));
+            title = "ההמרה האחרונה – מוכנה לשליחה";
         }
-        outputs.addAll(files);
-        long total = 0;
-        for (File f : files) total += f.length();
-        status.setText(files.size() == 1 ? "✓ מוכן לשליחה" : "✓ מוכן לשליחה – " + files.size() + " חלקים");
-        details.setText(String.format(Locale.US, "אורך %s · איכות %d kbps · סה\"כ %.1f מגה",
-                formatDuration(totalMs), bitrate / 1000, total / 1048576.0));
-        buildFileRows();
+        status.setText(title);
+        details.setText(info);
+        if (!files.equals(renderedFiles)) {
+            outputs.clear();
+            outputs.addAll(files);
+            renderedFiles = new ArrayList<>(files);
+            buildFileRows();
+        }
         setResultButtons(true);
     }
 
@@ -535,54 +550,6 @@ public class MainActivity extends Activity {
             p.bottomMargin = dp(8);
             filesBox.addView(row, p);
         }
-    }
-
-    private String baseName(Uri u) {
-        String title = null, artist = null;
-        MediaMetadataRetriever r = new MediaMetadataRetriever();
-        try {
-            r.setDataSource(this, u);
-            title = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE);
-            artist = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST);
-        } catch (Exception ignored) {
-        } finally {
-            try { r.release(); } catch (Exception ignored) { }
-        }
-        String name;
-        if (notEmpty(title)) name = notEmpty(artist) ? title + " - " + artist : title;
-        else if (notEmpty(artist)) name = artist + " " + new SimpleDateFormat("dd.MM.yy HH-mm", Locale.US).format(new Date());
-        else {
-            name = displayName(u);
-            if (name != null) {
-                int dot = name.lastIndexOf('.');
-                if (dot > 0) name = name.substring(0, dot);
-            }
-            if (!notEmpty(name) || name.matches("[0-9a-fA-F-]{16,}"))
-                name = "הקלטה " + new SimpleDateFormat("dd.MM.yy HH-mm", Locale.US).format(new Date());
-        }
-        name = name.replaceAll("[\\\\/:*?\"<>|\\n\\r\\t]", " ").replaceAll("\\s+", " ").trim();
-        if (name.length() > 80) name = name.substring(0, 80).trim();
-        return name.isEmpty() ? "הקלטה" : name;
-    }
-
-    private static boolean notEmpty(String s) {
-        return s != null && !s.trim().isEmpty();
-    }
-
-    private static String unique(String base, Set<String> used) {
-        String n = base;
-        int i = 2;
-        while (used.contains(n)) n = base + " (" + i++ + ")";
-        used.add(n);
-        return n;
-    }
-
-    private String displayName(Uri u) {
-        if ("file".equals(u.getScheme())) return u.getLastPathSegment();
-        try (Cursor c = getContentResolver().query(u, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
-            if (c != null && c.moveToFirst()) return c.getString(0);
-        } catch (Exception ignored) { }
-        return u.getLastPathSegment();
     }
 
     private static String formatDuration(long ms) {
