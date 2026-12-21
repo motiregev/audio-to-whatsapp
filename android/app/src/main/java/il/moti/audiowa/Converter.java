@@ -1,0 +1,397 @@
+package il.moti.audiowa;
+
+import android.content.Context;
+import android.media.AudioFormat;
+import android.media.MediaCodec;
+import android.media.MediaCodecInfo;
+import android.media.MediaExtractor;
+import android.media.MediaFormat;
+import android.media.MediaMetadataRetriever;
+import android.media.MediaMuxer;
+import android.net.Uri;
+
+import java.io.File;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.FloatBuffer;
+import java.nio.ShortBuffer;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * Converts any audio Android can decode (Ogg/Opus, Ogg/Vorbis, MP3, WAV, AMR, M4A...)
+ * into mono AAC .m4a files that WhatsApp sends as audio, each under the 16 MB limit.
+ * Bitrate is chosen from the duration so the file is as good as possible while still fitting;
+ * very long recordings are split into parts.
+ */
+public class Converter {
+
+    /** WhatsApp limit is 16 MB; aim lower to leave room for container overhead. */
+    static final long TARGET_BYTES = 15L * 1024 * 1024;
+    /** Hard safety limit: if a part ever reaches this size we close it and start a new one. */
+    static final long HARD_LIMIT_BYTES = (long) (15.6 * 1024 * 1024);
+    static final int MAX_BITRATE = 64000;
+    static final int MIN_BITRATE = 24000;
+
+    public interface Listener {
+        void onProgress(float fraction);
+    }
+
+    public static class Result {
+        public final List<File> files = new ArrayList<>();
+        public int bitrate;
+        public long durationMs;
+    }
+
+    private final Context ctx;
+    private volatile boolean cancelled;
+
+    public Converter(Context ctx) {
+        this.ctx = ctx;
+    }
+
+    public void cancel() {
+        cancelled = true;
+    }
+
+    public Result convert(Uri src, File outDir, String baseName, Listener listener) throws Exception {
+        MediaExtractor ex = new MediaExtractor();
+        ex.setDataSource(ctx, src, null);
+        int track = -1;
+        MediaFormat inFmt = null;
+        for (int i = 0; i < ex.getTrackCount(); i++) {
+            MediaFormat f = ex.getTrackFormat(i);
+            String m = f.getString(MediaFormat.KEY_MIME);
+            if (m != null && m.startsWith("audio/")) {
+                track = i;
+                inFmt = f;
+                break;
+            }
+        }
+        if (track < 0) {
+            ex.release();
+            throw new Exception("לא נמצא שמע בקובץ");
+        }
+        ex.selectTrack(track);
+
+        long durationUs = inFmt.containsKey(MediaFormat.KEY_DURATION) ? inFmt.getLong(MediaFormat.KEY_DURATION) : 0;
+        if (durationUs <= 0) durationUs = durationFromRetriever(src) * 1000L;
+        if (durationUs <= 0) durationUs = 3L * 3600 * 1000000; // unknown: assume long; the size guard splits if needed
+        double durSec = durationUs / 1e6;
+
+        // Pick bitrate and how many parts are needed.
+        int parts = 1;
+        int bitrate = (int) (TARGET_BYTES * 8 / durSec * 0.95);
+        if (bitrate < MIN_BITRATE) {
+            parts = (int) Math.ceil(durSec * MIN_BITRATE / (TARGET_BYTES * 8 * 0.95));
+            bitrate = (int) (TARGET_BYTES * 8 / (durSec / parts) * 0.95);
+        }
+        bitrate = Math.min(bitrate, MAX_BITRATE);
+        int outRate = bitrate >= 48000 ? 44100 : 22050;
+        long partSamples = parts == 1 ? Long.MAX_VALUE : (long) Math.ceil(durSec / parts * outRate);
+
+        Result result = new Result();
+        result.bitrate = bitrate;
+        result.durationMs = durationUs / 1000;
+
+        String mime = inFmt.getString(MediaFormat.KEY_MIME);
+        MediaCodec dec = MediaCodec.createDecoderByType(mime);
+        dec.configure(inFmt, null, null, 0);
+        dec.start();
+
+        int inRate = inFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE) ? inFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE) : 48000;
+        int channels = inFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT) ? inFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT) : 1;
+        int pcmEncoding = AudioFormat.ENCODING_PCM_16BIT;
+        Resampler rs = new Resampler(inRate, outRate);
+        PartSink sink = new PartSink(outDir, baseName, parts, partSamples, outRate, bitrate, result.files);
+
+        MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+        boolean inEos = false, outEos = false;
+        short[] mono = new short[0];
+        float lastProgress = -1;
+        try {
+            while (!outEos) {
+                if (cancelled) throw new InterruptedException("בוטל");
+                if (!inEos) {
+                    int i = dec.dequeueInputBuffer(10000);
+                    if (i >= 0) {
+                        ByteBuffer b = dec.getInputBuffer(i);
+                        int size = ex.readSampleData(b, 0);
+                        if (size < 0) {
+                            dec.queueInputBuffer(i, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                            inEos = true;
+                        } else {
+                            long t = ex.getSampleTime();
+                            dec.queueInputBuffer(i, 0, size, Math.max(0, t), 0);
+                            float p = Math.min(0.99f, (float) (t / (double) durationUs));
+                            if (listener != null && p - lastProgress >= 0.005f) {
+                                lastProgress = p;
+                                listener.onProgress(p);
+                            }
+                            ex.advance();
+                        }
+                    }
+                }
+                int o = dec.dequeueOutputBuffer(info, 10000);
+                if (o == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    MediaFormat of = dec.getOutputFormat();
+                    if (of.containsKey(MediaFormat.KEY_SAMPLE_RATE)) inRate = of.getInteger(MediaFormat.KEY_SAMPLE_RATE);
+                    if (of.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) channels = of.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
+                    if (of.containsKey(MediaFormat.KEY_PCM_ENCODING)) pcmEncoding = of.getInteger(MediaFormat.KEY_PCM_ENCODING);
+                    rs = new Resampler(inRate, outRate);
+                } else if (o >= 0) {
+                    if (info.size > 0) {
+                        ByteBuffer ob = dec.getOutputBuffer(o);
+                        ob.position(info.offset);
+                        ob.limit(info.offset + info.size);
+                        ob.order(ByteOrder.nativeOrder());
+                        int frames;
+                        if (pcmEncoding == AudioFormat.ENCODING_PCM_FLOAT) {
+                            FloatBuffer fb = ob.slice().order(ByteOrder.nativeOrder()).asFloatBuffer();
+                            frames = fb.remaining() / channels;
+                            if (mono.length < frames) mono = new short[frames];
+                            for (int f = 0; f < frames; f++) {
+                                float s = 0;
+                                for (int c = 0; c < channels; c++) s += fb.get();
+                                s /= channels;
+                                int v = (int) (s * 32767f);
+                                mono[f] = (short) Math.max(-32768, Math.min(32767, v));
+                            }
+                        } else {
+                            ShortBuffer sb = ob.slice().order(ByteOrder.nativeOrder()).asShortBuffer();
+                            frames = sb.remaining() / channels;
+                            if (mono.length < frames) mono = new short[frames];
+                            for (int f = 0; f < frames; f++) {
+                                int s = 0;
+                                for (int c = 0; c < channels; c++) s += sb.get();
+                                mono[f] = (short) (s / channels);
+                            }
+                        }
+                        short[] out = rs.process(mono, frames);
+                        sink.write(out, rs.outCount);
+                    }
+                    dec.releaseOutputBuffer(o, false);
+                    if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) outEos = true;
+                }
+            }
+            sink.finish();
+        } catch (Exception e) {
+            sink.abort();
+            throw e;
+        } finally {
+            try { dec.stop(); } catch (Exception ignored) { }
+            dec.release();
+            ex.release();
+        }
+        if (listener != null) listener.onProgress(1f);
+        return result;
+    }
+
+    private long durationFromRetriever(Uri src) {
+        MediaMetadataRetriever r = new MediaMetadataRetriever();
+        try {
+            r.setDataSource(ctx, src);
+            String d = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
+            return d == null ? 0 : Long.parseLong(d);
+        } catch (Exception e) {
+            return 0;
+        } finally {
+            try { r.release(); } catch (Exception ignored) { }
+        }
+    }
+
+    /** Linear-interpolation resampler for a mono 16-bit stream, keeping state between chunks. */
+    static class Resampler {
+        final int inRate, outRate;
+        final double step;
+        double pos = 0;
+        short prev = 0;
+        short[] buf = new short[0];
+        int outCount;
+
+        Resampler(int inRate, int outRate) {
+            this.inRate = inRate;
+            this.outRate = outRate;
+            this.step = inRate / (double) outRate;
+        }
+
+        short[] process(short[] in, int n) {
+            if (inRate == outRate) {
+                outCount = n;
+                return in;
+            }
+            int need = (int) ((n + 2) / step) + 2;
+            if (buf.length < need) buf = new short[need];
+            int k = 0;
+            while (pos < n - 1) {
+                int i = (int) Math.floor(pos);
+                double frac = pos - i;
+                int a = i < 0 ? prev : in[i];
+                int b = in[i + 1];
+                buf[k++] = (short) Math.round(a + (b - a) * frac);
+                pos += step;
+            }
+            if (n > 0) {
+                pos -= n;
+                prev = in[n - 1];
+            }
+            outCount = k;
+            return buf;
+        }
+    }
+
+    /** Writes PCM into one or more AAC .m4a files. */
+    static class PartSink {
+        final File dir;
+        final String base;
+        final int parts;
+        final long partSamples;
+        final int rate, bitrate;
+        final List<File> files;
+        AacWriter cur;
+        int index = 0;
+
+        PartSink(File dir, String base, int parts, long partSamples, int rate, int bitrate, List<File> files) {
+            this.dir = dir;
+            this.base = base;
+            this.parts = parts;
+            this.partSamples = partSamples;
+            this.rate = rate;
+            this.bitrate = bitrate;
+            this.files = files;
+        }
+
+        void write(short[] pcm, int n) throws Exception {
+            int off = 0;
+            while (n > 0) {
+                if (cur == null) open();
+                long room = partSamples - cur.samples;
+                int cnt = (int) Math.min(room, n);
+                cur.write(pcm, off, cnt);
+                off += cnt;
+                n -= cnt;
+                if (cur.samples >= partSamples || cur.bytes >= HARD_LIMIT_BYTES) {
+                    cur.finish();
+                    cur = null;
+                }
+            }
+        }
+
+        private void open() throws Exception {
+            index++;
+            String name = parts == 1 && index == 1 ? base + ".m4a" : base + " - חלק " + index + ".m4a";
+            File f = new File(dir, name);
+            files.add(f);
+            cur = new AacWriter(f, rate, bitrate);
+        }
+
+        void finish() throws Exception {
+            if (cur != null) {
+                cur.finish();
+                cur = null;
+            }
+            // If the size guard split a file that was planned as one, give the first part a part name too.
+            if (files.size() > 1 && parts == 1) {
+                File first = files.get(0);
+                File renamed = new File(dir, base + " - חלק 1.m4a");
+                if (first.renameTo(renamed)) files.set(0, renamed);
+            }
+        }
+
+        void abort() {
+            if (cur != null) {
+                try { cur.finish(); } catch (Exception ignored) { }
+                cur = null;
+            }
+            for (File f : files) f.delete();
+            files.clear();
+        }
+    }
+
+    /** MediaCodec AAC-LC mono encoder feeding an MP4 muxer. */
+    static class AacWriter {
+        final MediaCodec enc;
+        final MediaMuxer muxer;
+        final int rate;
+        final MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+        int track = -1;
+        boolean muxStarted;
+        long samples;
+        long bytes;
+
+        AacWriter(File out, int rate, int bitrate) throws Exception {
+            this.rate = rate;
+            MediaFormat f = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, rate, 1);
+            f.setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC);
+            f.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
+            f.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384);
+            enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC);
+            enc.configure(f, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            enc.start();
+            muxer = new MediaMuxer(out.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+        }
+
+        void write(short[] pcm, int off, int n) throws Exception {
+            while (n > 0) {
+                int i = enc.dequeueInputBuffer(10000);
+                if (i >= 0) {
+                    ByteBuffer ib = enc.getInputBuffer(i);
+                    ib.clear();
+                    ib.order(ByteOrder.nativeOrder());
+                    int cnt = Math.min(n, ib.remaining() / 2);
+                    ib.asShortBuffer().put(pcm, off, cnt);
+                    long pts = samples * 1000000L / rate;
+                    enc.queueInputBuffer(i, 0, cnt * 2, pts, 0);
+                    samples += cnt;
+                    off += cnt;
+                    n -= cnt;
+                }
+                drain(false);
+            }
+        }
+
+        private void drain(boolean untilEos) {
+            while (true) {
+                int o = enc.dequeueOutputBuffer(info, untilEos ? 10000 : 0);
+                if (o == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                    if (!untilEos) return;
+                } else if (o == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    track = muxer.addTrack(enc.getOutputFormat());
+                    muxer.start();
+                    muxStarted = true;
+                } else if (o >= 0) {
+                    ByteBuffer ob = enc.getOutputBuffer(o);
+                    boolean config = (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0;
+                    if (!config && info.size > 0 && muxStarted) {
+                        ob.position(info.offset);
+                        ob.limit(info.offset + info.size);
+                        muxer.writeSampleData(track, ob, info);
+                        bytes += info.size;
+                    }
+                    enc.releaseOutputBuffer(o, false);
+                    if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) return;
+                }
+            }
+        }
+
+        void finish() throws Exception {
+            try {
+                int i;
+                do {
+                    i = enc.dequeueInputBuffer(10000);
+                    if (i < 0) drain(false);
+                } while (i < 0);
+                long pts = samples * 1000000L / rate;
+                enc.queueInputBuffer(i, 0, 0, pts, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                drain(true);
+            } finally {
+                try { enc.stop(); } catch (Exception ignored) { }
+                enc.release();
+                if (muxStarted) {
+                    try { muxer.stop(); } catch (Exception ignored) { }
+                }
+                muxer.release();
+            }
+        }
+    }
+}

@@ -1,0 +1,540 @@
+package il.moti.audiowa;
+
+import android.app.Activity;
+import android.content.ActivityNotFoundException;
+import android.content.ClipData;
+import android.content.ContentResolver;
+import android.content.ContentValues;
+import android.content.Intent;
+import android.database.Cursor;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.media.MediaMetadataRetriever;
+import android.media.MediaPlayer;
+import android.net.Uri;
+import android.os.Bundle;
+import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.Parcelable;
+import android.provider.MediaStore;
+import android.provider.OpenableColumns;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowManager;
+import android.widget.Button;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+
+public class MainActivity extends Activity {
+
+    private static final int REQ_PICK = 1;
+    private static final int GREEN = Color.parseColor("#25D366");
+    private static final int DARK_GREEN = Color.parseColor("#075E54");
+    private static final int TEXT = Color.parseColor("#111B21");
+    private static final int MUTED = Color.parseColor("#667781");
+
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private TextView status, details;
+    private ProgressBar progress;
+    private Button cancelBtn, whatsappBtn, shareBtn, saveBtn, pickBtn;
+    private LinearLayout filesBox;
+    private Converter converter;
+    private boolean busy;
+    private final List<File> outputs = new ArrayList<>();
+    private MediaPlayer player;
+    private File playing;
+
+    @Override
+    protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        buildUi();
+        showIdle();
+        handleIntent(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleIntent(intent);
+    }
+
+    @Override
+    protected void onDestroy() {
+        stopPlayer();
+        if (converter != null) converter.cancel();
+        super.onDestroy();
+    }
+
+    // ---------- UI ----------
+
+    private void buildUi() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+
+        TextView bar = new TextView(this);
+        bar.setText(getString(R.string.app_name));
+        bar.setTextColor(Color.WHITE);
+        bar.setTextSize(22);
+        bar.setTypeface(Typeface.DEFAULT_BOLD);
+        bar.setBackgroundColor(DARK_GREEN);
+        bar.setPadding(dp(20), dp(18), dp(20), dp(18));
+        bar.setGravity(Gravity.START);
+        root.addView(bar, new LinearLayout.LayoutParams(-1, -2));
+
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(dp(16), dp(16), dp(16), dp(24));
+        scroll.addView(col);
+        root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+
+        LinearLayout card = card();
+        status = text(20, TEXT, true);
+        details = text(15, MUTED, false);
+        progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progress.setMax(1000);
+        progress.setProgressTintList(android.content.res.ColorStateList.valueOf(GREEN));
+        card.addView(status);
+        card.addView(details, lp(-1, -2, 6));
+        card.addView(progress, lp(-1, dp(14), 14));
+        cancelBtn = button("ביטול", Color.WHITE, TEXT);
+        cancelBtn.setOnClickListener(v -> { if (converter != null) converter.cancel(); });
+        card.addView(cancelBtn, lp(-1, -2, 8));
+        col.addView(card);
+
+        filesBox = new LinearLayout(this);
+        filesBox.setOrientation(LinearLayout.VERTICAL);
+        col.addView(filesBox, lp(-1, -2, 12));
+
+        whatsappBtn = button("שלח בווצאפ", GREEN, Color.WHITE);
+        whatsappBtn.setTextSize(20);
+        whatsappBtn.setOnClickListener(v -> shareToWhatsApp());
+        col.addView(whatsappBtn, lp(-1, dp(64), 16));
+
+        shareBtn = button("שתף לאפליקציה אחרת…", Color.WHITE, DARK_GREEN);
+        shareBtn.setOnClickListener(v -> startActivity(Intent.createChooser(buildShareIntent(), "שתף את ההקלטה")));
+        col.addView(shareBtn, lp(-1, dp(52), 10));
+
+        saveBtn = button("שמור בטלפון (תיקיית מוזיקה)", Color.WHITE, DARK_GREEN);
+        saveBtn.setOnClickListener(v -> saveToPhone());
+        col.addView(saveBtn, lp(-1, dp(52), 10));
+
+        pickBtn = button("בחר הקלטה מהטלפון", Color.WHITE, TEXT);
+        pickBtn.setOnClickListener(v -> pickFile());
+        col.addView(pickBtn, lp(-1, dp(52), 24));
+
+        TextView help = text(14, MUTED, false);
+        help.setText("איך משתמשים:\n"
+                + "1. באפליקציה שמקליטה, לוחצים \"שיתוף\" על ההקלטה ובוחרים \"ממיר לווצאפ\".\n"
+                + "2. ההמרה מתחילה לבד – לקובץ M4A שכל טלפון ומחשב פותחים, תמיד מתחת ל-16 מגה.\n"
+                + "3. לוחצים \"שלח בווצאפ\" ובוחרים למי.\n\n"
+                + "הקלטה ארוכה מאוד (מעל כשעה וחצי) מתחלקת אוטומטית לכמה חלקים, וכולם נשלחים יחד.");
+        col.addView(help, lp(-1, -2, 0));
+
+        setContentView(root);
+    }
+
+    private LinearLayout card() {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        c.setPadding(dp(18), dp(18), dp(18), dp(18));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.WHITE);
+        bg.setCornerRadius(dp(14));
+        c.setBackground(bg);
+        c.setElevation(dp(2));
+        return c;
+    }
+
+    private TextView text(int sp, int color, boolean bold) {
+        TextView t = new TextView(this);
+        t.setTextSize(sp);
+        t.setTextColor(color);
+        if (bold) t.setTypeface(Typeface.DEFAULT_BOLD);
+        t.setTextDirection(View.TEXT_DIRECTION_RTL);
+        t.setGravity(Gravity.START);
+        t.setLineSpacing(0, 1.15f);
+        return t;
+    }
+
+    private Button button(String label, int bg, int fg) {
+        Button btn = new Button(this);
+        btn.setText(label);
+        btn.setAllCaps(false);
+        btn.setTextSize(17);
+        btn.setTextColor(fg);
+        btn.setTypeface(Typeface.DEFAULT_BOLD);
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(bg);
+        d.setCornerRadius(dp(26));
+        if (bg == Color.WHITE) d.setStroke(dp(1), Color.parseColor("#D1D7DB"));
+        btn.setBackground(d);
+        btn.setStateListAnimator(null);
+        return btn;
+    }
+
+    private LinearLayout.LayoutParams lp(int w, int h, int topDp) {
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(w, h);
+        p.topMargin = dp(topDp);
+        return p;
+    }
+
+    private int dp(int v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+
+    private void showIdle() {
+        status.setText("שתף לכאן הקלטה");
+        details.setText("או בחר קובץ מהטלפון בכפתור למטה.");
+        progress.setVisibility(View.GONE);
+        cancelBtn.setVisibility(View.GONE);
+        setResultButtons(false);
+    }
+
+    private void setResultButtons(boolean on) {
+        int v = on ? View.VISIBLE : View.GONE;
+        whatsappBtn.setVisibility(v);
+        shareBtn.setVisibility(v);
+        saveBtn.setVisibility(v);
+        filesBox.setVisibility(v);
+        pickBtn.setText(on ? "המר הקלטה אחרת" : "בחר הקלטה מהטלפון");
+    }
+
+    // ---------- Input ----------
+
+    private void handleIntent(Intent in) {
+        if (in == null) return;
+        List<Uri> uris = new ArrayList<>();
+        String action = in.getAction();
+        if (Intent.ACTION_SEND.equals(action)) {
+            Parcelable p = in.getParcelableExtra(Intent.EXTRA_STREAM);
+            if (p instanceof Uri) uris.add((Uri) p);
+        } else if (Intent.ACTION_SEND_MULTIPLE.equals(action)) {
+            ArrayList<Parcelable> list = in.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
+            if (list != null) for (Parcelable p : list) if (p instanceof Uri) uris.add((Uri) p);
+        } else if (Intent.ACTION_VIEW.equals(action) && in.getData() != null) {
+            uris.add(in.getData());
+        }
+        if (uris.isEmpty() && in.getClipData() != null && !Intent.ACTION_MAIN.equals(action)) {
+            ClipData cd = in.getClipData();
+            for (int i = 0; i < cd.getItemCount(); i++) {
+                Uri u = cd.getItemAt(i).getUri();
+                if (u != null) uris.add(u);
+            }
+        }
+        if (!uris.isEmpty()) {
+            // Don't re-run the same share when the activity is recreated.
+            in.setAction(Intent.ACTION_MAIN);
+            start(uris);
+        }
+    }
+
+    private void pickFile() {
+        if (busy) return;
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("*/*");
+        i.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"audio/*", "application/ogg", "video/*"});
+        i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        startActivityForResult(i, REQ_PICK);
+    }
+
+    @Override
+    protected void onActivityResult(int req, int res, Intent data) {
+        super.onActivityResult(req, res, data);
+        if (req != REQ_PICK || res != RESULT_OK || data == null) return;
+        List<Uri> uris = new ArrayList<>();
+        if (data.getClipData() != null) {
+            for (int i = 0; i < data.getClipData().getItemCount(); i++) uris.add(data.getClipData().getItemAt(i).getUri());
+        } else if (data.getData() != null) {
+            uris.add(data.getData());
+        }
+        if (!uris.isEmpty()) start(uris);
+    }
+
+    // ---------- Conversion ----------
+
+    private void start(List<Uri> uris) {
+        if (busy) {
+            Toast.makeText(this, "ממתין לסיום ההמרה הנוכחית", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        busy = true;
+        stopPlayer();
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        setResultButtons(false);
+        pickBtn.setEnabled(false);
+        progress.setVisibility(View.VISIBLE);
+        progress.setProgress(0);
+        cancelBtn.setVisibility(View.VISIBLE);
+        status.setText("ממיר…");
+        details.setText("");
+        converter = new Converter(this);
+        final Converter conv = converter;
+
+        new Thread(() -> {
+            File dir = OutputProvider.outDir(this);
+            File[] old = dir.listFiles();
+            if (old != null) for (File f : old) f.delete();
+            List<File> all = new ArrayList<>();
+            Set<String> used = new HashSet<>();
+            String error = null;
+            int lastBitrate = 0;
+            long totalMs = 0;
+            try {
+                for (int k = 0; k < uris.size(); k++) {
+                    final int idx = k;
+                    final int count = uris.size();
+                    Uri u = uris.get(k);
+                    String base = unique(baseName(u), used);
+                    ui.post(() -> details.setText((count > 1 ? "קובץ " + (idx + 1) + " מתוך " + count + "\n" : "") + base));
+                    Converter.Result r = conv.convert(u, dir, base, f ->
+                            ui.post(() -> {
+                                progress.setProgress((int) (1000 * (idx + f) / count));
+                                status.setText("ממיר… " + (int) (100 * (idx + f) / count) + "%");
+                            }));
+                    all.addAll(r.files);
+                    lastBitrate = r.bitrate;
+                    totalMs += r.durationMs;
+                }
+            } catch (InterruptedException e) {
+                error = "ההמרה בוטלה";
+            } catch (Throwable e) {
+                error = "לא הצלחתי להמיר את הקובץ.\n" + (e.getMessage() == null ? e.toString() : e.getMessage());
+            }
+            final String err = error;
+            final int br = lastBitrate;
+            final long ms = totalMs;
+            ui.post(() -> finished(all, err, br, ms));
+        }).start();
+    }
+
+    private void finished(List<File> files, String error, int bitrate, long totalMs) {
+        if (isDestroyed()) return;
+        busy = false;
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        pickBtn.setEnabled(true);
+        progress.setVisibility(View.GONE);
+        cancelBtn.setVisibility(View.GONE);
+        outputs.clear();
+        if (error != null || files.isEmpty()) {
+            status.setText(error != null ? error : "לא נוצר קובץ");
+            details.setText("");
+            setResultButtons(false);
+            return;
+        }
+        outputs.addAll(files);
+        long total = 0;
+        for (File f : files) total += f.length();
+        status.setText(files.size() == 1 ? "✓ מוכן לשליחה" : "✓ מוכן לשליחה – " + files.size() + " חלקים");
+        details.setText(String.format(Locale.US, "אורך %s · איכות %d kbps · סה\"כ %.1f מגה",
+                formatDuration(totalMs), bitrate / 1000, total / 1048576.0));
+        buildFileRows();
+        setResultButtons(true);
+    }
+
+    private void buildFileRows() {
+        filesBox.removeAllViews();
+        for (File f : outputs) {
+            LinearLayout row = card();
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(14), dp(12), dp(14), dp(12));
+            TextView name = text(15, TEXT, false);
+            name.setText(f.getName() + "\n" + String.format(Locale.US, "%.1f מגה", f.length() / 1048576.0));
+            row.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
+            Button play = button("▶ האזן", Color.WHITE, DARK_GREEN);
+            play.setTextSize(14);
+            play.setOnClickListener(v -> togglePlay(f, (Button) v));
+            row.addView(play, new LinearLayout.LayoutParams(dp(100), dp(44)));
+            LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2);
+            p.bottomMargin = dp(8);
+            filesBox.addView(row, p);
+        }
+    }
+
+    private String baseName(Uri u) {
+        String title = null, artist = null;
+        MediaMetadataRetriever r = new MediaMetadataRetriever();
+        try {
+            r.setDataSource(this, u);
+            title = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE);
+            artist = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST);
+        } catch (Exception ignored) {
+        } finally {
+            try { r.release(); } catch (Exception ignored) { }
+        }
+        String name;
+        if (notEmpty(title)) name = notEmpty(artist) ? title + " - " + artist : title;
+        else if (notEmpty(artist)) name = artist + " " + new SimpleDateFormat("dd.MM.yy HH-mm", Locale.US).format(new Date());
+        else {
+            name = displayName(u);
+            if (name != null) {
+                int dot = name.lastIndexOf('.');
+                if (dot > 0) name = name.substring(0, dot);
+            }
+            if (!notEmpty(name) || name.matches("[0-9a-fA-F-]{16,}"))
+                name = "הקלטה " + new SimpleDateFormat("dd.MM.yy HH-mm", Locale.US).format(new Date());
+        }
+        name = name.replaceAll("[\\\\/:*?\"<>|\\n\\r\\t]", " ").replaceAll("\\s+", " ").trim();
+        if (name.length() > 80) name = name.substring(0, 80).trim();
+        return name.isEmpty() ? "הקלטה" : name;
+    }
+
+    private static boolean notEmpty(String s) {
+        return s != null && !s.trim().isEmpty();
+    }
+
+    private static String unique(String base, Set<String> used) {
+        String n = base;
+        int i = 2;
+        while (used.contains(n)) n = base + " (" + i++ + ")";
+        used.add(n);
+        return n;
+    }
+
+    private String displayName(Uri u) {
+        if ("file".equals(u.getScheme())) return u.getLastPathSegment();
+        try (Cursor c = getContentResolver().query(u, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst()) return c.getString(0);
+        } catch (Exception ignored) { }
+        return u.getLastPathSegment();
+    }
+
+    private static String formatDuration(long ms) {
+        long s = ms / 1000;
+        long h = s / 3600, m = (s % 3600) / 60, sec = s % 60;
+        return h > 0 ? String.format(Locale.US, "%d:%02d:%02d", h, m, sec) : String.format(Locale.US, "%d:%02d", m, sec);
+    }
+
+    // ---------- Output ----------
+
+    private Intent buildShareIntent() {
+        Intent s;
+        ContentResolver cr = getContentResolver();
+        if (outputs.size() == 1) {
+            Uri u = OutputProvider.uriFor(outputs.get(0));
+            s = new Intent(Intent.ACTION_SEND);
+            s.putExtra(Intent.EXTRA_STREAM, u);
+            s.setClipData(ClipData.newUri(cr, outputs.get(0).getName(), u));
+        } else {
+            ArrayList<Uri> list = new ArrayList<>();
+            ClipData cd = null;
+            for (File f : outputs) {
+                Uri u = OutputProvider.uriFor(f);
+                list.add(u);
+                if (cd == null) cd = ClipData.newUri(cr, f.getName(), u);
+                else cd.addItem(new ClipData.Item(u));
+            }
+            s = new Intent(Intent.ACTION_SEND_MULTIPLE);
+            s.putParcelableArrayListExtra(Intent.EXTRA_STREAM, list);
+            s.setClipData(cd);
+        }
+        s.setType("audio/mp4");
+        s.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        return s;
+    }
+
+    private void shareToWhatsApp() {
+        if (outputs.isEmpty()) return;
+        stopPlayer();
+        for (String pkg : new String[]{"com.whatsapp", "com.whatsapp.w4b"}) {
+            Intent s = buildShareIntent();
+            s.setPackage(pkg);
+            try {
+                startActivity(s);
+                return;
+            } catch (ActivityNotFoundException ignored) {
+            }
+        }
+        Toast.makeText(this, "ווצאפ לא נמצא – בחר אפליקציה", Toast.LENGTH_SHORT).show();
+        startActivity(Intent.createChooser(buildShareIntent(), "שתף את ההקלטה"));
+    }
+
+    private void saveToPhone() {
+        int ok = 0;
+        for (File f : outputs) {
+            ContentValues v = new ContentValues();
+            v.put(MediaStore.Audio.Media.DISPLAY_NAME, f.getName());
+            v.put(MediaStore.Audio.Media.MIME_TYPE, "audio/mp4");
+            v.put(MediaStore.Audio.Media.RELATIVE_PATH, Environment.DIRECTORY_MUSIC + "/ממיר לווצאפ");
+            v.put(MediaStore.Audio.Media.IS_PENDING, 1);
+            ContentResolver cr = getContentResolver();
+            Uri dest = cr.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, v);
+            if (dest == null) continue;
+            try (InputStream in = new FileInputStream(f); OutputStream out = cr.openOutputStream(dest)) {
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                ContentValues done = new ContentValues();
+                done.put(MediaStore.Audio.Media.IS_PENDING, 0);
+                cr.update(dest, done, null, null);
+                ok++;
+            } catch (Exception e) {
+                cr.delete(dest, null, null);
+            }
+        }
+        Toast.makeText(this, ok == outputs.size()
+                ? "נשמר בתיקייה: מוזיקה / ממיר לווצאפ"
+                : "השמירה נכשלה", Toast.LENGTH_LONG).show();
+    }
+
+    private void togglePlay(File f, Button btn) {
+        boolean wasThis = f.equals(playing);
+        stopPlayer();
+        resetPlayButtons();
+        if (wasThis) return;
+        try {
+            player = new MediaPlayer();
+            player.setDataSource(f.getAbsolutePath());
+            player.setOnCompletionListener(mp -> { stopPlayer(); resetPlayButtons(); });
+            player.prepare();
+            player.start();
+            playing = f;
+            btn.setText("■ עצור");
+        } catch (Exception e) {
+            stopPlayer();
+            Toast.makeText(this, "לא ניתן לנגן", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void resetPlayButtons() {
+        for (int i = 0; i < filesBox.getChildCount(); i++) {
+            View row = filesBox.getChildAt(i);
+            if (row instanceof ViewGroup) {
+                ViewGroup g = (ViewGroup) row;
+                View last = g.getChildAt(g.getChildCount() - 1);
+                if (last instanceof Button) ((Button) last).setText("▶ האזן");
+            }
+        }
+    }
+
+    private void stopPlayer() {
+        if (player != null) {
+            try { player.stop(); } catch (Exception ignored) { }
+            player.release();
+            player = null;
+        }
+        playing = null;
+    }
+}

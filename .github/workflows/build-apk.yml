@@ -1,0 +1,32 @@
+name: Build APK
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.10.2' }
+      - name: Build
+        run: |
+          set -o pipefail
+          gradle -p android assembleRelease --no-daemon 2>&1 | tee build.log
+      - run: cp android/app/build/outputs/apk/release/app-release.apk audio-to-whatsapp.apk
+      - name: Publish as the "latest" release
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: |
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest audio-to-whatsapp.apk --title "גרסה אחרונה (build ${{ github.run_number }})" --notes "קובץ ה-APK העדכני של ממיר לווצאפ."
+      - name: Publish the build log when the build fails
+        if: failure()
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: |
+          gh release delete build-log --yes --cleanup-tag || true
+          gh release create build-log build.log --prerelease --title "Build log (failed build ${{ github.run_number }})" --notes "Log of the failed build."
