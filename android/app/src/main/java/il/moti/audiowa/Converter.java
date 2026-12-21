@@ -31,7 +31,10 @@ public class Converter {
     /** Hard safety limit: if a part ever reaches this size we close it and start a new one. */
     static final long HARD_LIMIT_BYTES = (long) (15.6 * 1024 * 1024);
     static final int MAX_BITRATE = 64000;
-    static final int MIN_BITRATE = 24000;
+    /** Lowest bitrate for one file (speech stays fully intelligible); longer recordings are split. */
+    static final int MIN_BITRATE = 16000;
+    /** Below this bitrate HE-AAC (much better than plain AAC at low rates) is used. */
+    static final int HE_AAC_BELOW = 24000;
 
     public interface Listener {
         void onProgress(float fraction);
@@ -88,6 +91,7 @@ public class Converter {
         }
         bitrate = Math.min(bitrate, MAX_BITRATE);
         int outRate = bitrate >= 48000 ? 44100 : 22050;
+        boolean heAac = bitrate < HE_AAC_BELOW;
         long partSamples = parts == 1 ? Long.MAX_VALUE : (long) Math.ceil(durSec / parts * outRate);
 
         Result result = new Result();
@@ -103,7 +107,7 @@ public class Converter {
         int channels = inFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT) ? inFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT) : 1;
         int pcmEncoding = AudioFormat.ENCODING_PCM_16BIT;
         Resampler rs = new Resampler(inRate, outRate);
-        PartSink sink = new PartSink(outDir, baseName, parts, partSamples, outRate, bitrate, result.files);
+        PartSink sink = new PartSink(outDir, baseName, parts, partSamples, outRate, bitrate, heAac, result.files);
 
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
         boolean inEos = false, outEos = false;
@@ -247,11 +251,13 @@ public class Converter {
         final int parts;
         final long partSamples;
         final int rate, bitrate;
+        final boolean heAac;
         final List<File> files;
         AacWriter cur;
         int index = 0;
 
-        PartSink(File dir, String base, int parts, long partSamples, int rate, int bitrate, List<File> files) {
+        PartSink(File dir, String base, int parts, long partSamples, int rate, int bitrate, boolean heAac, List<File> files) {
+            this.heAac = heAac;
             this.dir = dir;
             this.base = base;
             this.parts = parts;
@@ -282,7 +288,7 @@ public class Converter {
             String name = parts == 1 && index == 1 ? base + ".m4a" : base + " - חלק " + index + ".m4a";
             File f = new File(dir, name);
             files.add(f);
-            cur = new AacWriter(f, rate, bitrate);
+            cur = new AacWriter(f, rate, bitrate, heAac);
         }
 
         void finish() throws Exception {
@@ -319,16 +325,35 @@ public class Converter {
         long samples;
         long bytes;
 
-        AacWriter(File out, int rate, int bitrate) throws Exception {
+        AacWriter(File out, int rate, int bitrate, boolean heAac) throws Exception {
             this.rate = rate;
+            MediaCodec c = null;
+            if (heAac) {
+                try {
+                    c = createEncoder(rate, bitrate, MediaCodecInfo.CodecProfileLevel.AACObjectHE);
+                } catch (Exception e) {
+                    c = null; // phone has no HE-AAC encoder: fall back to plain AAC
+                }
+            }
+            if (c == null) c = createEncoder(rate, bitrate, MediaCodecInfo.CodecProfileLevel.AACObjectLC);
+            enc = c;
+            muxer = new MediaMuxer(out.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+        }
+
+        private static MediaCodec createEncoder(int rate, int bitrate, int profile) throws Exception {
             MediaFormat f = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, rate, 1);
-            f.setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC);
+            f.setInteger(MediaFormat.KEY_AAC_PROFILE, profile);
             f.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
             f.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384);
-            enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC);
-            enc.configure(f, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
-            enc.start();
-            muxer = new MediaMuxer(out.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+            MediaCodec c = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC);
+            try {
+                c.configure(f, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                c.start();
+            } catch (Exception e) {
+                c.release();
+                throw e;
+            }
+            return c;
         }
 
         void write(short[] pcm, int off, int n) throws Exception {
