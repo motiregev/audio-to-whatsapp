@@ -116,9 +116,14 @@ public class Converter {
         try {
             while (!outEos) {
                 if (cancelled) throw new InterruptedException("בוטל");
-                if (!inEos) {
-                    int i = dec.dequeueInputBuffer(10000);
-                    if (i >= 0) {
+                // Feed every free input buffer without waiting, then drain every ready output.
+                // (Waiting on each buffer made long recordings very slow.)
+                boolean moved = false;
+                while (!inEos) {
+                    int i = dec.dequeueInputBuffer(0);
+                    if (i < 0) break;
+                    moved = true;
+                    {
                         ByteBuffer b = dec.getInputBuffer(i);
                         int size = ex.readSampleData(b, 0);
                         if (size < 0) {
@@ -136,7 +141,10 @@ public class Converter {
                         }
                     }
                 }
-                int o = dec.dequeueOutputBuffer(info, 10000);
+                while (!outEos) {
+                int o = dec.dequeueOutputBuffer(info, moved ? 0 : 5000);
+                if (o == MediaCodec.INFO_TRY_AGAIN_LATER) break;
+                moved = true;
                 if (o == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                     MediaFormat of = dec.getOutputFormat();
                     if (of.containsKey(MediaFormat.KEY_SAMPLE_RATE)) inRate = of.getInteger(MediaFormat.KEY_SAMPLE_RATE);
@@ -176,6 +184,7 @@ public class Converter {
                     }
                     dec.releaseOutputBuffer(o, false);
                     if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) outEos = true;
+                }
                 }
             }
             sink.finish();
@@ -267,7 +276,28 @@ public class Converter {
             this.files = files;
         }
 
+        /** Collects the small decoder chunks into big blocks, so the encoder gets fewer, fuller buffers. */
+        final short[] pending = new short[16384];
+        int pendingN = 0;
+
         void write(short[] pcm, int n) throws Exception {
+            int off = 0;
+            while (n > 0) {
+                int cnt = Math.min(n, pending.length - pendingN);
+                System.arraycopy(pcm, off, pending, pendingN, cnt);
+                pendingN += cnt;
+                off += cnt;
+                n -= cnt;
+                if (pendingN == pending.length) flush();
+            }
+        }
+
+        private void flush() throws Exception {
+            if (pendingN > 0) writeNow(pending, pendingN);
+            pendingN = 0;
+        }
+
+        private void writeNow(short[] pcm, int n) throws Exception {
             int off = 0;
             while (n > 0) {
                 if (cur == null) open();
@@ -292,6 +322,7 @@ public class Converter {
         }
 
         void finish() throws Exception {
+            flush();
             if (cur != null) {
                 cur.finish();
                 cur = null;
@@ -358,7 +389,11 @@ public class Converter {
 
         void write(short[] pcm, int off, int n) throws Exception {
             while (n > 0) {
-                int i = enc.dequeueInputBuffer(10000);
+                int i = enc.dequeueInputBuffer(0);
+                if (i < 0) {
+                    drain(false);
+                    i = enc.dequeueInputBuffer(5000);
+                }
                 if (i >= 0) {
                     ByteBuffer ib = enc.getInputBuffer(i);
                     ib.clear();
