@@ -44,6 +44,8 @@ public class Converter {
         public final List<File> files = new ArrayList<>();
         public int bitrate;
         public long durationMs;
+        /** What kind of file the source was, e.g. "Ogg/Opus" or "MP3". */
+        public String format = "";
     }
 
     private final Context ctx;
@@ -57,7 +59,139 @@ public class Converter {
         cancelled = true;
     }
 
+    /**
+     * Detects the file type by itself. Ogg/Opus (what most recording apps make) is decoded inside
+     * the app, which is much faster; every other format Android knows (MP3, M4A/AAC, WAV, AMR,
+     * FLAC, Ogg/Vorbis, the sound of a video...) goes through Android's own decoder.
+     */
     public Result convert(Uri src, File outDir, String baseName, Listener listener) throws Exception {
+        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_FOREGROUND);
+        OggOpusReader opus = null;
+        try {
+            opus = OggOpusReader.open(ctx.getContentResolver().openInputStream(src));
+        } catch (Exception ignored) {
+        }
+        if (opus != null) {
+            try {
+                return convertOpus(opus, src, outDir, baseName, listener);
+            } catch (InterruptedException e) {
+                throw e;
+            } catch (Exception e) {
+                // Something in the fast path failed: do it again with Android's decoder.
+            } finally {
+                opus.close();
+            }
+        }
+        return convertWithMediaCodec(src, outDir, baseName, listener);
+    }
+
+    /** How the output is made: bitrate, sample rate, AAC type and how many parts. */
+    static class Plan {
+        int parts = 1, bitrate, outRate;
+        boolean heAac;
+        long partSamples;
+    }
+
+    static Plan plan(long durationUs, boolean opusRates) {
+        double durSec = durationUs / 1e6;
+        Plan p = new Plan();
+        int bitrate = (int) (TARGET_BYTES * 8 / durSec * 0.95);
+        if (bitrate < MIN_BITRATE) {
+            p.parts = (int) Math.ceil(durSec * MIN_BITRATE / (TARGET_BYTES * 8 * 0.95));
+            bitrate = (int) (TARGET_BYTES * 8 / (durSec / p.parts) * 0.95);
+        }
+        p.bitrate = Math.min(bitrate, MAX_BITRATE);
+        // Opus decodes straight to 48/24 kHz, so those rates need no resampling.
+        if (opusRates) p.outRate = p.bitrate >= 48000 ? 48000 : 24000;
+        else p.outRate = p.bitrate >= 48000 ? 44100 : 22050;
+        p.heAac = p.bitrate < HE_AAC_BELOW;
+        p.partSamples = p.parts == 1 ? Long.MAX_VALUE : (long) Math.ceil(durSec / p.parts * p.outRate);
+        return p;
+    }
+
+    private long probeDuration(Uri src) {
+        MediaExtractor ex = new MediaExtractor();
+        try {
+            ex.setDataSource(ctx, src, null);
+            for (int i = 0; i < ex.getTrackCount(); i++) {
+                MediaFormat f = ex.getTrackFormat(i);
+                String m = f.getString(MediaFormat.KEY_MIME);
+                if (m != null && m.startsWith("audio/") && f.containsKey(MediaFormat.KEY_DURATION)) {
+                    long d = f.getLong(MediaFormat.KEY_DURATION);
+                    if (d > 0) return d;
+                }
+            }
+        } catch (Exception ignored) {
+        } finally {
+            ex.release();
+        }
+        long d = durationFromRetriever(src) * 1000L;
+        return d > 0 ? d : 3L * 3600 * 1000000; // unknown: assume long; the size guard splits if needed
+    }
+
+    /** Fast path: Ogg/Opus decoded in the app with the Concentus decoder (no round trips to Android's media service). */
+    private Result convertOpus(OggOpusReader r, Uri src, File outDir, String baseName, Listener listener) throws Exception {
+        long durationUs = probeDuration(src);
+        Plan p = plan(durationUs, true);
+        Result result = new Result();
+        result.bitrate = p.bitrate;
+        result.durationMs = durationUs / 1000;
+        result.format = "Ogg/Opus";
+
+        org.concentus.OpusDecoder dec = new org.concentus.OpusDecoder(p.outRate, r.channels);
+        PartSink sink = new PartSink(outDir, baseName, p.parts, p.partSamples, p.outRate, p.bitrate, p.heAac, result.files);
+        short[] pcm = new short[5760 * r.channels];
+        short[] mono = new short[5760];
+        int skip = (int) ((long) r.preSkip * p.outRate / 48000);
+        float gain = r.gainQ8 == 0 ? 1f : (float) Math.pow(10, r.gainQ8 / (20.0 * 256));
+        double total48 = durationUs / 1e6 * 48000;
+        float lastProgress = -1;
+        int good = 0, bad = 0;
+        long decoded = 0;
+        try {
+            int n;
+            while ((n = r.nextPacket()) >= 0) {
+                if (cancelled) throw new InterruptedException("בוטל");
+                if (n == 0) continue;
+                int s;
+                try {
+                    s = dec.decode(r.packet, 0, n, pcm, 0, 5760, false);
+                    good++;
+                } catch (Exception e) {
+                    if (++bad > 50 && bad > good) throw new java.io.IOException("opus decode failed");
+                    continue; // one damaged packet: skip it
+                }
+                int k = 0;
+                for (int i = 0; i < s; i++) {
+                    int v = r.channels == 2 ? (pcm[2 * i] + pcm[2 * i + 1]) / 2 : pcm[i];
+                    if (gain != 1f) v = Math.max(-32768, Math.min(32767, (int) (v * gain)));
+                    mono[k++] = (short) v;
+                }
+                int start = Math.min(skip, k);
+                skip -= start;
+                if (k - start > 0) {
+                    if (start > 0) System.arraycopy(mono, start, mono, 0, k - start);
+                    sink.write(mono, k - start);
+                    decoded += k - start;
+                }
+                float prog = (float) Math.min(0.99, r.granule / total48);
+                if (listener != null && prog - lastProgress >= 0.005f) {
+                    lastProgress = prog;
+                    listener.onProgress(prog);
+                }
+            }
+            if (decoded == 0) throw new java.io.IOException("no audio decoded");
+            sink.finish();
+        } catch (Exception e) {
+            sink.abort();
+            throw e;
+        }
+        if (listener != null) listener.onProgress(1f);
+        return result;
+    }
+
+    /** Any other format: Android's MediaExtractor + MediaCodec decoder. */
+    private Result convertWithMediaCodec(Uri src, File outDir, String baseName, Listener listener) throws Exception {
         MediaExtractor ex = new MediaExtractor();
         ex.setDataSource(ctx, src, null);
         int track = -1;
@@ -80,25 +214,18 @@ public class Converter {
         long durationUs = inFmt.containsKey(MediaFormat.KEY_DURATION) ? inFmt.getLong(MediaFormat.KEY_DURATION) : 0;
         if (durationUs <= 0) durationUs = durationFromRetriever(src) * 1000L;
         if (durationUs <= 0) durationUs = 3L * 3600 * 1000000; // unknown: assume long; the size guard splits if needed
-        double durSec = durationUs / 1e6;
 
-        // Pick bitrate and how many parts are needed.
-        int parts = 1;
-        int bitrate = (int) (TARGET_BYTES * 8 / durSec * 0.95);
-        if (bitrate < MIN_BITRATE) {
-            parts = (int) Math.ceil(durSec * MIN_BITRATE / (TARGET_BYTES * 8 * 0.95));
-            bitrate = (int) (TARGET_BYTES * 8 / (durSec / parts) * 0.95);
-        }
-        bitrate = Math.min(bitrate, MAX_BITRATE);
-        int outRate = bitrate >= 48000 ? 44100 : 22050;
-        boolean heAac = bitrate < HE_AAC_BELOW;
-        long partSamples = parts == 1 ? Long.MAX_VALUE : (long) Math.ceil(durSec / parts * outRate);
+        Plan plan = plan(durationUs, false);
+        int parts = plan.parts, bitrate = plan.bitrate, outRate = plan.outRate;
+        boolean heAac = plan.heAac;
+        long partSamples = plan.partSamples;
 
         Result result = new Result();
         result.bitrate = bitrate;
         result.durationMs = durationUs / 1000;
 
         String mime = inFmt.getString(MediaFormat.KEY_MIME);
+        result.format = formatName(mime);
         MediaCodec dec = MediaCodec.createDecoderByType(mime);
         android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_FOREGROUND);
         MediaFormat fastFmt = new MediaFormat(inFmt);
@@ -208,6 +335,22 @@ public class Converter {
         }
         if (listener != null) listener.onProgress(1f);
         return result;
+    }
+
+    static String formatName(String mime) {
+        if (mime == null) return "";
+        switch (mime) {
+            case "audio/mpeg": return "MP3";
+            case "audio/mp4a-latm": return "AAC/M4A";
+            case "audio/opus": return "Opus";
+            case "audio/vorbis": return "Ogg/Vorbis";
+            case "audio/raw": return "WAV";
+            case "audio/flac": return "FLAC";
+            case "audio/3gpp": return "AMR";
+            case "audio/amr-wb": return "AMR-WB";
+            case "audio/ac3": return "AC3";
+            default: return mime.replace("audio/", "").toUpperCase(java.util.Locale.US);
+        }
     }
 
     private long durationFromRetriever(Uri src) {

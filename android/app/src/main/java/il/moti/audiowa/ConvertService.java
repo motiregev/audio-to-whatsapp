@@ -49,6 +49,7 @@ public class ConvertService extends Service {
         static List<File> outputs = new ArrayList<>();
         static String error;
         static int bitrate;
+        static String format = "";
         static long totalMs;
         static boolean hasResult;
         static Runnable listener;
@@ -128,6 +129,7 @@ public class ConvertService extends Service {
         String error = null;
         int lastBitrate = 0;
         long totalMs = 0;
+        Set<String> formats = new java.util.LinkedHashSet<>();
         try {
             for (int k = 0; k < uris.size(); k++) {
                 final int idx = k;
@@ -139,6 +141,7 @@ public class ConvertService extends Service {
                 Converter.Result r = conv.convert(u, dir, base, f -> ui.post(() -> onProgress((idx + f) / count, base)));
                 all.addAll(r.files);
                 lastBitrate = r.bitrate;
+                if (!r.format.isEmpty()) formats.add(r.format);
                 totalMs += r.durationMs;
             }
         } catch (InterruptedException e) {
@@ -149,7 +152,8 @@ public class ConvertService extends Service {
         final String err = error;
         final int br = lastBitrate;
         final long ms = totalMs;
-        ui.post(() -> done(all, err, br, ms));
+        final String fmt = String.join(", ", formats);
+        ui.post(() -> { Job.format = fmt; done(all, err, br, ms); });
     }
 
     private void onProgress(float p, String name) {

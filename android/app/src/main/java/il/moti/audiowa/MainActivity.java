@@ -181,7 +181,7 @@ public class MainActivity extends Activity {
         TextView help = text(14, MUTED, false);
         help.setText("איך משתמשים:\n"
                 + "1. באפליקציה שמקליטה, לוחצים \"שיתוף\" על ההקלטה ובוחרים \"ממיר לווצאפ\".\n"
-                + "2. ההמרה מתחילה לבד – לקובץ M4A שכל טלפון ומחשב פותחים, תמיד מתחת ל-16 מגה.\n"
+                + "2. האפליקציה מזהה לבד את סוג הקובץ (OGG, OPUS, MP3, M4A, WAV, AMR, FLAC וגם סרטונים) וממירה לבד – לקובץ M4A שכל טלפון ומחשב פותחים, תמיד מתחת ל-16 מגה.\n"
                 + "3. לוחצים \"שלח בווצאפ\" ובוחרים למי.\n\n"
                 + "הקלטה ארוכה מאוד (מעל כשעתיים) מתחלקת אוטומטית לכמה חלקים, וכולם נשלחים יחד.\n\nאפשר לצאת מהאפליקציה בזמן ההמרה – היא ממשיכה ברקע, ומגיעה הודעה עם כפתור \"שלח בווצאפ\" כשהיא מוכנה.");
         col.addView(help, lp(-1, -2, 0));
@@ -510,6 +510,7 @@ public class MainActivity extends Activity {
             title = files.size() == 1 ? "✓ מוכן לשליחה" : "✓ מוכן לשליחה – " + files.size() + " חלקים";
             info = String.format(Locale.US, "אורך %s · איכות %d kbps · סה\"כ %.1f מגה",
                     formatDuration(ConvertService.Job.totalMs), ConvertService.Job.bitrate / 1000, total / 1048576.0);
+            if (!ConvertService.Job.format.isEmpty()) info = "סוג הקובץ המקורי: " + ConvertService.Job.format + "\n" + info;
         } else {
             // App was reopened: show the last converted files, if any are still here.
             File[] last = OutputProvider.outDir(this).listFiles((d, n) -> n.endsWith(".m4a"));
