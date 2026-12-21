@@ -71,7 +71,8 @@ public class OutputProvider extends ContentProvider {
 
     @Override public String getType(Uri uri) {
         String n = uri.getLastPathSegment();
-        return n != null && n.endsWith(".apk") ? "application/vnd.android.package-archive" : "audio/mp4";
+        if (n != null && n.endsWith(".apk")) return "application/vnd.android.package-archive";
+        return n != null && n.endsWith(".mp3") ? "audio/mpeg" : "audio/mp4";
     }
     @Override public Uri insert(Uri uri, ContentValues v) { return null; }
     @Override public int delete(Uri uri, String s, String[] a) { return 0; }

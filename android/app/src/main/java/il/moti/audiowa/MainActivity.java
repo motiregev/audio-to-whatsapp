@@ -65,7 +65,7 @@ public class MainActivity extends Activity {
     private final Handler ui = new Handler(Looper.getMainLooper());
     private TextView status, details;
     private ProgressBar progress;
-    private Button cancelBtn, whatsappBtn, shareBtn, saveBtn, pickBtn, updateBtn;
+    private Button cancelBtn, whatsappBtn, shareBtn, saveBtn, pickBtn, updateBtn, renameBtn;
     private TextView versionText;
     private String updateUrl;
     private int updateBuild;
@@ -170,6 +170,10 @@ public class MainActivity extends Activity {
         shareBtn.setOnClickListener(v -> startActivity(Intent.createChooser(buildShareIntent(), "שתף את ההקלטה")));
         col.addView(shareBtn, lp(-1, dp(52), 10));
 
+        renameBtn = button("✎ שנה את שם הקובץ", Color.WHITE, DARK_GREEN);
+        renameBtn.setOnClickListener(v -> renameDialog());
+        col.addView(renameBtn, lp(-1, dp(52), 10));
+
         saveBtn = button("שמור בטלפון (תיקיית מוזיקה)", Color.WHITE, DARK_GREEN);
         saveBtn.setOnClickListener(v -> saveToPhone());
         col.addView(saveBtn, lp(-1, dp(52), 10));
@@ -178,13 +182,15 @@ public class MainActivity extends Activity {
         pickBtn.setOnClickListener(v -> pickFile());
         col.addView(pickBtn, lp(-1, dp(52), 24));
 
+        col.addView(settingsCard(), lp(-1, -2, 0));
+
         TextView help = text(14, MUTED, false);
         help.setText("איך משתמשים:\n"
                 + "1. באפליקציה שמקליטה, לוחצים \"שיתוף\" על ההקלטה ובוחרים \"ממיר לווצאפ\".\n"
                 + "2. האפליקציה מזהה לבד את סוג הקובץ (OGG, OPUS, MP3, M4A, WAV, AMR, FLAC וגם סרטונים) וממירה לבד – לקובץ M4A שכל טלפון ומחשב פותחים, תמיד מתחת ל-16 מגה.\n"
                 + "3. לוחצים \"שלח בווצאפ\" ובוחרים למי.\n\n"
                 + "הקלטה ארוכה מאוד (מעל כשעתיים) מתחלקת אוטומטית לכמה חלקים, וכולם נשלחים יחד.\n\nאפשר לצאת מהאפליקציה בזמן ההמרה – היא ממשיכה ברקע, ומגיעה הודעה עם כפתור \"שלח בווצאפ\" כשהיא מוכנה.");
-        col.addView(help, lp(-1, -2, 0));
+        col.addView(help, lp(-1, -2, 20));
 
         versionText = text(13, MUTED, false);
         versionText.setText("גרסה " + currentBuild() + " · לחץ כאן לבדיקת עדכונים");
@@ -257,6 +263,7 @@ public class MainActivity extends Activity {
         whatsappBtn.setVisibility(v);
         shareBtn.setVisibility(v);
         saveBtn.setVisibility(v);
+        renameBtn.setVisibility(v);
         filesBox.setVisibility(v);
         pickBtn.setText(on ? "המר הקלטה אחרת" : "בחר הקלטה מהטלפון");
     }
@@ -457,6 +464,9 @@ public class MainActivity extends Activity {
     // ---------- Conversion ----------
 
     static final String ACTION_SEND_WA = "il.moti.audiowa.SEND_WA";
+    static final String PREFS = "settings";
+    static final String PREF_BOOST = "boost";
+    static final String PREF_PAUSES = "pauses";
     private List<File> renderedFiles;
 
     private void start(List<Uri> uris) {
@@ -508,12 +518,17 @@ public class MainActivity extends Activity {
             long total = 0;
             for (File f : files) total += f.length();
             title = files.size() == 1 ? "✓ מוכן לשליחה" : "✓ מוכן לשליחה – " + files.size() + " חלקים";
+            long outMs = ConvertService.Job.outputMs;
+            String len = formatDuration(ConvertService.Job.totalMs);
+            if (outMs > 0 && outMs < ConvertService.Job.totalMs - 5000)
+                len = formatDuration(outMs) + " (קוצר מ-" + len + ")";
             info = String.format(Locale.US, "אורך %s · איכות %d kbps · סה\"כ %.1f מגה",
-                    formatDuration(ConvertService.Job.totalMs), ConvertService.Job.bitrate / 1000, total / 1048576.0);
+                    len, ConvertService.Job.bitrate / 1000, total / 1048576.0);
+            if (ConvertService.Job.copied) info = "הקובץ כבר מתאים לווצאפ, אז הוא נשלח כמו שהוא – בלי המרה.\n" + info;
             if (!ConvertService.Job.format.isEmpty()) info = "סוג הקובץ המקורי: " + ConvertService.Job.format + "\n" + info;
         } else {
             // App was reopened: show the last converted files, if any are still here.
-            File[] last = OutputProvider.outDir(this).listFiles((d, n) -> n.endsWith(".m4a"));
+            File[] last = OutputProvider.outDir(this).listFiles((d, n) -> n.endsWith(".m4a") || n.endsWith(".mp3"));
             if (last == null || last.length == 0) {
                 showIdle();
                 return;
@@ -582,9 +597,103 @@ public class MainActivity extends Activity {
             s.putParcelableArrayListExtra(Intent.EXTRA_STREAM, list);
             s.setClipData(cd);
         }
-        s.setType("audio/mp4");
+        s.setType(mimeFor(outputs));
         s.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         return s;
+    }
+
+    private static String mimeFor(List<File> files) {
+        boolean mp3 = false, m4a = false;
+        for (File f : files) {
+            if (f.getName().endsWith(".mp3")) mp3 = true;
+            else m4a = true;
+        }
+        return mp3 && m4a ? "audio/*" : mp3 ? "audio/mpeg" : "audio/mp4";
+    }
+
+    // ---------- Settings ----------
+
+    private View settingsCard() {
+        LinearLayout c = card();
+        TextView t = text(17, TEXT, true);
+        t.setText("הגדרות");
+        c.addView(t);
+        android.content.SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        c.addView(settingSwitch(prefs, PREF_BOOST, "הגברת הקלטות חלשות",
+                "מגביר הקלטה חלשה לעוצמה רגילה, כמו להגביר ווליום – בלי עיוות ובלי צרימות. בהקלטה שכבר חזקה כמעט לא משנה."), lp(-1, -2, 12));
+        c.addView(settingSwitch(prefs, PREF_PAUSES, "קיצור שתיקות ארוכות",
+                "שתיקה של יותר משנייה מתקצרת לפחות משנייה. ההקלטה נעשית קצרה יותר, והאיכות עולה."), lp(-1, -2, 12));
+        TextView note = text(13, MUTED, false);
+        note.setText("כשאחת ההגדרות דלוקה, גם קובץ MP3/M4A קטן עובר המרה (כדי להחיל אותה).");
+        c.addView(note, lp(-1, -2, 10));
+        return c;
+    }
+
+    private View settingSwitch(android.content.SharedPreferences prefs, String key, String title, String desc) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        android.widget.Switch sw = new android.widget.Switch(this);
+        sw.setText(title);
+        sw.setTextSize(16);
+        sw.setTextColor(TEXT);
+        sw.setChecked(prefs.getBoolean(key, false));
+        sw.setOnCheckedChangeListener((b, on) -> prefs.edit().putBoolean(key, on).apply());
+        box.addView(sw, new LinearLayout.LayoutParams(-1, -2));
+        TextView d = text(13, MUTED, false);
+        d.setText(desc);
+        box.addView(d);
+        return box;
+    }
+
+    // ---------- Rename ----------
+
+    private void renameDialog() {
+        if (outputs.isEmpty()) return;
+        String cur = outputs.get(0).getName().replaceAll("\\.(m4a|mp3)$", "").replaceAll(" - חלק \\d+$", "");
+        android.widget.EditText et = new android.widget.EditText(this);
+        et.setText(cur);
+        et.setSelectAllOnFocus(true);
+        et.setTextDirection(View.TEXT_DIRECTION_RTL);
+        et.setSingleLine(true);
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setPadding(dp(20), dp(8), dp(20), 0);
+        wrap.addView(et, new LinearLayout.LayoutParams(-1, -2));
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("שם הקובץ")
+                .setView(wrap)
+                .setPositiveButton("שמור", (d, w) -> doRename(et.getText().toString()))
+                .setNegativeButton("ביטול", null)
+                .show();
+        et.requestFocus();
+    }
+
+    private void doRename(String name) {
+        name = name.replaceAll("[\\\\/:*?\"<>|\\n\\r\\t]", " ").replaceAll("\\s+", " ").trim();
+        if (name.length() > 80) name = name.substring(0, 80).trim();
+        if (name.isEmpty()) return;
+        stopPlayer();
+        List<File> renamed = new ArrayList<>();
+        boolean ok = true;
+        for (int i = 0; i < outputs.size(); i++) {
+            File f = outputs.get(i);
+            String ext = f.getName().endsWith(".mp3") ? ".mp3" : ".m4a";
+            String n = outputs.size() == 1 ? name + ext : name + " - חלק " + (i + 1) + ext;
+            File nf = new File(f.getParentFile(), n);
+            if (nf.equals(f)) {
+                renamed.add(f);
+            } else if (f.renameTo(nf)) {
+                renamed.add(nf);
+            } else {
+                renamed.add(f);
+                ok = false;
+            }
+        }
+        if (ConvertService.Job.hasResult) ConvertService.Job.outputs = renamed;
+        outputs.clear();
+        outputs.addAll(renamed);
+        renderedFiles = null;
+        render();
+        Toast.makeText(this, ok ? "השם עודכן" : "לא הצלחתי לשנות את השם", Toast.LENGTH_SHORT).show();
     }
 
     private void shareToWhatsApp() {
@@ -608,7 +717,7 @@ public class MainActivity extends Activity {
         for (File f : outputs) {
             ContentValues v = new ContentValues();
             v.put(MediaStore.Audio.Media.DISPLAY_NAME, f.getName());
-            v.put(MediaStore.Audio.Media.MIME_TYPE, "audio/mp4");
+            v.put(MediaStore.Audio.Media.MIME_TYPE, f.getName().endsWith(".mp3") ? "audio/mpeg" : "audio/mp4");
             v.put(MediaStore.Audio.Media.RELATIVE_PATH, Environment.DIRECTORY_MUSIC + "/ממיר לווצאפ");
             v.put(MediaStore.Audio.Media.IS_PENDING, 1);
             ContentResolver cr = getContentResolver();

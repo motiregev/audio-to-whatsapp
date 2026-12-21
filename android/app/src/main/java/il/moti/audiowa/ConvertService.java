@@ -50,6 +50,8 @@ public class ConvertService extends Service {
         static String error;
         static int bitrate;
         static String format = "";
+        static long outputMs;
+        static boolean copied;
         static long totalMs;
         static boolean hasResult;
         static Runnable listener;
@@ -112,7 +114,10 @@ public class ConvertService extends Service {
         Job.hasResult = false;
         Job.outputs = new ArrayList<>();
         Job.fileLabel = "";
-        Job.converter = new Converter(this);
+        android.content.SharedPreferences prefs = getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE);
+        Job.converter = new Converter(this,
+                prefs.getBoolean(MainActivity.PREF_BOOST, false),
+                prefs.getBoolean(MainActivity.PREF_PAUSES, false));
         Job.changed();
         final Converter conv = Job.converter;
 
@@ -129,6 +134,8 @@ public class ConvertService extends Service {
         String error = null;
         int lastBitrate = 0;
         long totalMs = 0;
+        long outMs = 0;
+        boolean allCopied = true;
         Set<String> formats = new java.util.LinkedHashSet<>();
         try {
             for (int k = 0; k < uris.size(); k++) {
@@ -143,6 +150,8 @@ public class ConvertService extends Service {
                 lastBitrate = r.bitrate;
                 if (!r.format.isEmpty()) formats.add(r.format);
                 totalMs += r.durationMs;
+                outMs += r.outputMs;
+                allCopied &= r.copied;
             }
         } catch (InterruptedException e) {
             error = "ההמרה בוטלה";
@@ -153,7 +162,9 @@ public class ConvertService extends Service {
         final int br = lastBitrate;
         final long ms = totalMs;
         final String fmt = String.join(", ", formats);
-        ui.post(() -> { Job.format = fmt; done(all, err, br, ms); });
+        final long oms = outMs;
+        final boolean cp = allCopied && !all.isEmpty();
+        ui.post(() -> { Job.format = fmt; Job.outputMs = oms; Job.copied = cp; done(all, err, br, ms); });
     }
 
     private void onProgress(float p, String name) {

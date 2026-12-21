@@ -46,13 +46,20 @@ public class Converter {
         public long durationMs;
         /** What kind of file the source was, e.g. "Ogg/Opus" or "MP3". */
         public String format = "";
+        /** Length of the result (shorter than the original when pauses were shortened). */
+        public long outputMs;
+        /** True when the file was already fine for WhatsApp and was sent as it is. */
+        public boolean copied;
     }
 
     private final Context ctx;
+    private final boolean boost, shortenPauses;
     private volatile boolean cancelled;
 
-    public Converter(Context ctx) {
+    public Converter(Context ctx, boolean boost, boolean shortenPauses) {
         this.ctx = ctx;
+        this.boost = boost;
+        this.shortenPauses = shortenPauses;
     }
 
     public void cancel() {
@@ -66,6 +73,10 @@ public class Converter {
      */
     public Result convert(Uri src, File outDir, String baseName, Listener listener) throws Exception {
         android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_FOREGROUND);
+        if (!boost && !shortenPauses) {
+            Result asIs = copyIfAlreadyFine(src, outDir, baseName);
+            if (asIs != null) return asIs;
+        }
         OggOpusReader opus = null;
         try {
             opus = OggOpusReader.open(ctx.getContentResolver().openInputStream(src));
@@ -83,6 +94,62 @@ public class Converter {
             }
         }
         return convertWithMediaCodec(src, outDir, baseName, listener);
+    }
+
+    /**
+     * If the file is already MP3 or M4A (audio only) and under the WhatsApp limit, there is nothing
+     * to convert: it is copied as it is, which takes a moment.
+     */
+    private Result copyIfAlreadyFine(Uri src, File outDir, String baseName) {
+        try {
+            long size = -1;
+            try (android.content.res.AssetFileDescriptor fd = ctx.getContentResolver().openAssetFileDescriptor(src, "r")) {
+                if (fd != null) size = fd.getLength();
+            } catch (Exception ignored) { }
+            if (size <= 0 || size > TARGET_BYTES) return null;
+            byte[] head = new byte[12];
+            try (java.io.InputStream in = ctx.getContentResolver().openInputStream(src)) {
+                int got = 0, r;
+                while (got < 12 && (r = in.read(head, got, 12 - got)) > 0) got += r;
+                if (got < 12) return null;
+            }
+            boolean mp3 = (head[0] == 'I' && head[1] == 'D' && head[2] == '3')
+                    || ((head[0] & 0xff) == 0xff && (head[1] & 0xe0) == 0xe0);
+            boolean mp4 = head[4] == 'f' && head[5] == 't' && head[6] == 'y' && head[7] == 'p';
+            if (!mp3 && !mp4) return null;
+            // Make sure Android sees exactly one track and it is MP3 / AAC audio (not a video).
+            MediaExtractor ex = new MediaExtractor();
+            String mime;
+            long durationUs;
+            try {
+                ex.setDataSource(ctx, src, null);
+                if (ex.getTrackCount() != 1) return null;
+                MediaFormat f = ex.getTrackFormat(0);
+                mime = f.getString(MediaFormat.KEY_MIME);
+                durationUs = f.containsKey(MediaFormat.KEY_DURATION) ? f.getLong(MediaFormat.KEY_DURATION) : 0;
+            } finally {
+                ex.release();
+            }
+            if (mp3 && !"audio/mpeg".equals(mime)) return null;
+            if (mp4 && !"audio/mp4a-latm".equals(mime)) return null;
+            File dest = new File(outDir, baseName + (mp3 ? ".mp3" : ".m4a"));
+            try (java.io.InputStream in = ctx.getContentResolver().openInputStream(src);
+                 java.io.OutputStream out = new java.io.FileOutputStream(dest)) {
+                byte[] buf = new byte[1 << 16];
+                int r;
+                while ((r = in.read(buf)) > 0) out.write(buf, 0, r);
+            }
+            Result res = new Result();
+            res.files.add(dest);
+            res.copied = true;
+            res.format = mp3 ? "MP3" : "AAC/M4A";
+            res.durationMs = durationUs / 1000;
+            res.outputMs = res.durationMs;
+            res.bitrate = durationUs > 0 ? (int) (dest.length() * 8 * 1000000L / durationUs) : 0;
+            return res;
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     /** How the output is made: bitrate, sample rate, AAC type and how many parts. */
@@ -140,6 +207,7 @@ public class Converter {
 
         org.concentus.OpusDecoder dec = new org.concentus.OpusDecoder(p.outRate, r.channels);
         PartSink sink = new PartSink(outDir, baseName, p.parts, p.partSamples, p.outRate, p.bitrate, p.heAac, result.files);
+        Enhancer en = new Enhancer(p.outRate, boost, shortenPauses, sink::write);
         short[] pcm = new short[5760 * r.channels];
         short[] mono = new short[5760];
         int skip = (int) ((long) r.preSkip * p.outRate / 48000);
@@ -171,7 +239,7 @@ public class Converter {
                 skip -= start;
                 if (k - start > 0) {
                     if (start > 0) System.arraycopy(mono, start, mono, 0, k - start);
-                    sink.write(mono, k - start);
+                    en.write(mono, k - start);
                     decoded += k - start;
                 }
                 float prog = (float) Math.min(0.99, r.granule / total48);
@@ -181,11 +249,13 @@ public class Converter {
                 }
             }
             if (decoded == 0) throw new java.io.IOException("no audio decoded");
+            en.finish();
             sink.finish();
         } catch (Exception e) {
             sink.abort();
             throw e;
         }
+        result.outputMs = en.written() * 1000L / p.outRate;
         if (listener != null) listener.onProgress(1f);
         return result;
     }
@@ -245,6 +315,7 @@ public class Converter {
         int pcmEncoding = AudioFormat.ENCODING_PCM_16BIT;
         Resampler rs = new Resampler(inRate, outRate);
         PartSink sink = new PartSink(outDir, baseName, parts, partSamples, outRate, bitrate, heAac, result.files);
+        Enhancer en = new Enhancer(outRate, boost, shortenPauses, sink::write);
 
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
         boolean inEos = false, outEos = false;
@@ -317,13 +388,14 @@ public class Converter {
                             }
                         }
                         short[] out = rs.process(mono, frames);
-                        sink.write(out, rs.outCount);
+                        en.write(out, rs.outCount);
                     }
                     dec.releaseOutputBuffer(o, false);
                     if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) outEos = true;
                 }
                 }
             }
+            en.finish();
             sink.finish();
         } catch (Exception e) {
             sink.abort();
@@ -333,6 +405,7 @@ public class Converter {
             dec.release();
             ex.release();
         }
+        result.outputMs = en.written() * 1000L / outRate;
         if (listener != null) listener.onProgress(1f);
         return result;
     }
